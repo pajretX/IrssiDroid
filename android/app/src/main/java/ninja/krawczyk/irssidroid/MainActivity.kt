@@ -1,6 +1,7 @@
 package ninja.krawczyk.irssidroid
 
 import android.content.Intent
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
@@ -48,6 +49,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
@@ -223,6 +225,7 @@ private var VoiceColor = Color(0xFF56D364)
 private var NickRegular = Color(0xFFC9D1D9)
 private var IsDarkTheme = true
 private var ForceMonospace = false
+private var DialogMaxHeight = 460.dp
 
 private fun applyPalette(p: AppPalette) {
     BgDark = p.bg
@@ -463,6 +466,9 @@ private fun IrssiDroidApp(
     onExitApp: () -> Unit
 ) {
     val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    DialogMaxHeight = if (isLandscape) 240.dp else 460.dp
     val serverUrl by client.serverUrl.collectAsState()
     val token by client.token.collectAsState()
     val wsState by client.wsState.collectAsState()
@@ -584,65 +590,8 @@ private fun IrssiDroidApp(
         inputField = TextFieldValue("")
     }
 
-    ModalNavigationDrawer(
-        drawerState = drawerState,
-        drawerContent = {
-            ModalDrawerSheet(
-                drawerContainerColor = SurfaceDark,
-                modifier = Modifier.width(300.dp)
-            ) {
-                ChannelDrawerContent(
-                    wsState = wsState,
-                    irssiConnected = irssiConnected,
-                    channels = channels,
-                    activeChannel = activeChannel,
-                    onSelect = { ch ->
-                        client.selectChannel(ch)
-                        scope.launch { drawerState.close() }
-                    },
-                    onLongPress = { ch ->
-                        drawerActionChannel = ch
-                    },
-                    onNew = { showNewDialog = true },
-                    onNotifications = {
-                        scope.launch { drawerState.close() }
-                        client.fetchNotifySettings()
-                        showNotifyDialog = true
-                    },
-                    onSettings = {
-                        scope.launch { drawerState.close() }
-                        showSettings = true
-                    },
-                    onOpenAutoop = {
-                        scope.launch { drawerState.close() }
-                        client.fetchAutoop()
-                        showAutoopDialog = true
-                    },
-                    onOpenScripts = {
-                        scope.launch { drawerState.close() }
-                        client.fetchScripts()
-                        showScriptsDialog = true
-                    },
-                    onOpenLogs = {
-                        scope.launch { drawerState.close() }
-                        client.fetchLogs()
-                        showLogsDialog = true
-                    },
-                    onOpenMarks = {
-                        scope.launch { drawerState.close() }
-                        client.fetchMarks()
-                        showMarksListDialog = true
-                    },
-                    onOpenThemes = {
-                        scope.launch { drawerState.close() }
-                        showThemeDialog = true
-                    },
-                    onReconnect = { client.connect() },
-                    onExit = onExitApp
-                )
-            }
-        }
-    ) {
+    @Composable
+    fun MainChatScaffold(showMenuButton: Boolean) {
         Scaffold(
             containerColor = BgDark,
             topBar = {
@@ -650,183 +599,288 @@ private fun IrssiDroidApp(
                     color = SurfaceDark,
                     modifier = Modifier.fillMaxWidth().statusBarsPadding()
                 ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        // Row 1: menu + full-width channel/PM name and topic
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 4.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            IconButton(onClick = { scope.launch { drawerState.open() } }) {
-                                Icon(Icons.Default.Menu, contentDescription = "Kanały", tint = TextPrimary)
-                            }
-                            Column(
+                    if (isLandscape) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Row(
                                 modifier = Modifier
-                                    .weight(1f)
-                                    .padding(end = 12.dp)
+                                    .fillMaxWidth()
+                                    .height(44.dp)
+                                    .padding(horizontal = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(8.dp)
-                                            .clip(CircleShape)
-                                            .background(
-                                                when {
-                                                    wsState == ConnectionState.CONNECTED && irssiConnected -> AccentGreen
-                                                    wsState == ConnectionState.CONNECTING -> HighlightBar
-                                                    else -> AccentRed
-                                                }
-                                            )
-                                    )
+                                if (showMenuButton) {
+                                    IconButton(
+                                        onClick = { scope.launch { drawerState.open() } },
+                                        modifier = Modifier.size(36.dp)
+                                    ) {
+                                        Icon(Icons.Default.Menu, contentDescription = "Kanały", tint = TextPrimary, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            when {
+                                                wsState == ConnectionState.CONNECTED && irssiConnected -> AccentGreen
+                                                wsState == ConnectionState.CONNECTING -> HighlightBar
+                                                else -> AccentRed
+                                            }
+                                        )
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = activeChannel?.target ?: "IrssiDroid",
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                val landscapeTopic = when {
+                                    wsState != ConnectionState.CONNECTED -> "Łączenie..."
+                                    !irssiConnected -> "irssi offline"
+                                    activeChannel?.topic?.isNotBlank() == true -> activeChannel!!.topic
+                                    activeChannel?.isPm == true -> "PM"
+                                    else -> ""
+                                }
+                                if (landscapeTopic.isNotBlank()) {
                                     Spacer(Modifier.width(8.dp))
                                     Text(
-                                        text = activeChannel?.target ?: "IrssiDroid",
-                                        fontSize = 18.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = TextPrimary,
+                                        text = landscapeTopic,
+                                        fontSize = 11.sp,
+                                        color = TextMuted,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false)
+                                        modifier = Modifier.weight(1f)
                                     )
-                                    if (activeChannel?.network?.isNotBlank() == true) {
-                                        Spacer(Modifier.width(8.dp))
-                                        Text(
-                                            text = activeChannel!!.network,
-                                            fontSize = 11.sp,
-                                            color = TextMuted
+                                } else {
+                                    Spacer(Modifier.weight(1f))
+                                }
+                                if (activeChannel != null) {
+                                    IconButton(onClick = { showChannelNotifyDialog = true }, modifier = Modifier.size(34.dp)) {
+                                        Icon(
+                                            Icons.Default.Notifications,
+                                            contentDescription = "Powiadomienia kanału",
+                                            tint = when (activeChannel!!.notifyMode) {
+                                                "mute" -> AccentRed
+                                                "all" -> AccentGreen
+                                                "mentions" -> HighlightBar
+                                                else -> TextMuted
+                                            },
+                                            modifier = Modifier.size(18.dp)
                                         )
                                     }
                                 }
-                                val subtitle = when {
-                                    wsState != ConnectionState.CONNECTED -> "Łączenie z serwerem..."
-                                    !irssiConnected -> "Brak połączenia z irssi"
-                                    activeChannel?.topic?.isNotBlank() == true -> activeChannel!!.topic
-                                    activeChannel?.isPm == true -> "Wiadomość prywatna"
-                                    activeChannel != null -> ""
-                                    else -> "Wybierz kanał z menu"
+                                if (activeChannel != null && activeChannel!!.isPm) {
+                                    val otrKey = "${activeChannel!!.network.lowercase()}|${activeChannel!!.target.lowercase()}"
+                                    val otrState = otrStates[otrKey] ?: "off"
+                                    IconButton(onClick = { showOtrDialog = true }, modifier = Modifier.size(34.dp)) {
+                                        if (otrState == "off") {
+                                            Icon(painter = painterResource(R.drawable.ic_lock_open), contentDescription = "OTR", tint = TextMuted, modifier = Modifier.size(18.dp))
+                                        } else {
+                                            Icon(Icons.Default.Lock, contentDescription = "OTR", tint = if (otrState == "encrypted") AccentGreen else HighlightBar, modifier = Modifier.size(18.dp))
+                                        }
+                                    }
                                 }
-                                if (subtitle.isNotBlank()) {
-                                    Text(
-                                        text = subtitle,
-                                        fontSize = 12.sp,
-                                        lineHeight = 16.sp,
-                                        color = TextMuted,
-                                        maxLines = 3,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                if (activeChannel != null && !activeChannel!!.isPm) {
+                                    IconButton(onClick = { client.requestNames(); showNickSheet = true }, modifier = Modifier.size(34.dp)) {
+                                        Icon(Icons.Default.Person, contentDescription = "Użytkownicy", tint = TextPrimary, modifier = Modifier.size(18.dp))
+                                    }
+                                    IconButton(onClick = { client.requestChannelInfo(); showChannelSettingsDialog = true }, modifier = Modifier.size(34.dp)) {
+                                        Icon(Icons.Default.Settings, contentDescription = "Ustawienia kanału", tint = TextMuted, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                                if (activeChannel != null) {
+                                    IconButton(onClick = { showCloseDialog = activeChannel }, modifier = Modifier.size(34.dp)) {
+                                        Icon(Icons.Default.Close, contentDescription = "Zamknij okno", tint = TextMuted, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                                IconButton(onClick = { client.connect() }, modifier = Modifier.size(34.dp)) {
+                                    Icon(Icons.Default.Refresh, contentDescription = "Odśwież", tint = TextMuted, modifier = Modifier.size(18.dp))
                                 }
                             }
+                            HorizontalDivider(color = SurfaceElevated)
                         }
-
-                        // Row 2: compact full-width action toolbar
-                        HorizontalDivider(color = SurfaceElevated)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(42.dp)
-                                .padding(horizontal = 8.dp),
-                            horizontalArrangement = Arrangement.SpaceEvenly,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            if (activeChannel != null) {
-                                IconButton(
-                                    onClick = { showChannelNotifyDialog = true },
-                                    modifier = Modifier.size(40.dp)
+                    } else {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            // Row 1: menu + full-width channel/PM name and topic
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 4.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                                    Icon(Icons.Default.Menu, contentDescription = "Kanały", tint = TextPrimary)
+                                }
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 12.dp)
                                 ) {
-                                    Icon(
-                                        Icons.Default.Notifications,
-                                        contentDescription = "Powiadomienia kanału",
-                                        tint = when (activeChannel!!.notifyMode) {
-                                            "mute" -> AccentRed
-                                            "all" -> AccentGreen
-                                            "mentions" -> HighlightBar
-                                            else -> TextMuted
-                                        },
-                                        modifier = Modifier.size(20.dp)
-                                    )
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(8.dp)
+                                                .clip(CircleShape)
+                                                .background(
+                                                    when {
+                                                        wsState == ConnectionState.CONNECTED && irssiConnected -> AccentGreen
+                                                        wsState == ConnectionState.CONNECTING -> HighlightBar
+                                                        else -> AccentRed
+                                                    }
+                                                )
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(
+                                            text = activeChannel?.target ?: "IrssiDroid",
+                                            fontSize = 18.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = TextPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        if (activeChannel?.network?.isNotBlank() == true) {
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(
+                                                text = activeChannel!!.network,
+                                                fontSize = 11.sp,
+                                                color = TextMuted
+                                            )
+                                        }
+                                    }
+                                    val subtitle = when {
+                                        wsState != ConnectionState.CONNECTED -> "Łączenie z serwerem..."
+                                        !irssiConnected -> "Brak połączenia z irssi"
+                                        activeChannel?.topic?.isNotBlank() == true -> activeChannel!!.topic
+                                        activeChannel?.isPm == true -> "Wiadomość prywatna"
+                                        activeChannel != null -> ""
+                                        else -> "Wybierz kanał z menu"
+                                    }
+                                    if (subtitle.isNotBlank()) {
+                                        Text(
+                                            text = subtitle,
+                                            fontSize = 12.sp,
+                                            lineHeight = 16.sp,
+                                            color = TextMuted,
+                                            maxLines = 3,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                             }
-                            if (activeChannel != null && activeChannel!!.isPm) {
-                                val otrKey = "${activeChannel!!.network.lowercase()}|${activeChannel!!.target.lowercase()}"
-                                val otrState = otrStates[otrKey] ?: "off"
-                                IconButton(
-                                    onClick = { showOtrDialog = true },
-                                    modifier = Modifier.size(40.dp)
-                                ) {
-                                    if (otrState == "off") {
+
+                            // Row 2: compact full-width action toolbar
+                            HorizontalDivider(color = SurfaceElevated)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(42.dp)
+                                    .padding(horizontal = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (activeChannel != null) {
+                                    IconButton(
+                                        onClick = { showChannelNotifyDialog = true },
+                                        modifier = Modifier.size(40.dp)
+                                    ) {
                                         Icon(
-                                            painter = painterResource(R.drawable.ic_lock_open),
-                                            contentDescription = "OTR wyłączone (otwarta kłódka)",
+                                            Icons.Default.Notifications,
+                                            contentDescription = "Powiadomienia kanału",
+                                            tint = when (activeChannel!!.notifyMode) {
+                                                "mute" -> AccentRed
+                                                "all" -> AccentGreen
+                                                "mentions" -> HighlightBar
+                                                else -> TextMuted
+                                            },
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
+                                if (activeChannel != null && activeChannel!!.isPm) {
+                                    val otrKey = "${activeChannel!!.network.lowercase()}|${activeChannel!!.target.lowercase()}"
+                                    val otrState = otrStates[otrKey] ?: "off"
+                                    IconButton(
+                                        onClick = { showOtrDialog = true },
+                                        modifier = Modifier.size(40.dp)
+                                    ) {
+                                        if (otrState == "off") {
+                                            Icon(
+                                                painter = painterResource(R.drawable.ic_lock_open),
+                                                contentDescription = "OTR wyłączone (otwarta kłódka)",
+                                                tint = TextMuted,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        } else {
+                                            Icon(
+                                                Icons.Default.Lock,
+                                                contentDescription = "OTR aktywne (zamknięta kłódka)",
+                                                tint = if (otrState == "encrypted") AccentGreen else HighlightBar,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                if (activeChannel != null && !activeChannel!!.isPm) {
+                                    IconButton(
+                                        onClick = {
+                                            client.requestNames()
+                                            showNickSheet = true
+                                        },
+                                        modifier = Modifier.size(40.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Person,
+                                            contentDescription = "Użytkownicy",
+                                            tint = TextPrimary,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            client.requestChannelInfo()
+                                            showChannelSettingsDialog = true
+                                        },
+                                        modifier = Modifier.size(40.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Settings,
+                                            contentDescription = "Ustawienia kanału",
                                             tint = TextMuted,
                                             modifier = Modifier.size(20.dp)
                                         )
-                                    } else {
+                                    }
+                                }
+                                if (activeChannel != null) {
+                                    IconButton(
+                                        onClick = { showCloseDialog = activeChannel },
+                                        modifier = Modifier.size(40.dp)
+                                    ) {
                                         Icon(
-                                            Icons.Default.Lock,
-                                            contentDescription = "OTR aktywne (zamknięta kłódka)",
-                                            tint = if (otrState == "encrypted") AccentGreen else HighlightBar,
+                                            Icons.Default.Close,
+                                            contentDescription = "Zamknij okno",
+                                            tint = TextMuted,
                                             modifier = Modifier.size(20.dp)
                                         )
                                     }
                                 }
-                            }
-                            if (activeChannel != null && !activeChannel!!.isPm) {
                                 IconButton(
-                                    onClick = {
-                                        client.requestNames()
-                                        showNickSheet = true
-                                    },
+                                    onClick = { client.connect() },
                                     modifier = Modifier.size(40.dp)
                                 ) {
                                     Icon(
-                                        Icons.Default.Person,
-                                        contentDescription = "Użytkownicy",
-                                        tint = TextPrimary,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-                                IconButton(
-                                    onClick = {
-                                        client.requestChannelInfo()
-                                        showChannelSettingsDialog = true
-                                    },
-                                    modifier = Modifier.size(40.dp)
-                                ) {
-                                    Icon(
-                                        Icons.Default.Settings,
-                                        contentDescription = "Ustawienia kanału",
+                                        Icons.Default.Refresh,
+                                        contentDescription = "Odśwież",
                                         tint = TextMuted,
                                         modifier = Modifier.size(20.dp)
                                     )
                                 }
                             }
-                            if (activeChannel != null) {
-                                IconButton(
-                                    onClick = { showCloseDialog = activeChannel },
-                                    modifier = Modifier.size(40.dp)
-                                ) {
-                                    Icon(
-                                        Icons.Default.Close,
-                                        contentDescription = "Zamknij okno",
-                                        tint = TextMuted,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-                            }
-                            IconButton(
-                                onClick = { client.connect() },
-                                modifier = Modifier.size(40.dp)
-                            ) {
-                                Icon(
-                                    Icons.Default.Refresh,
-                                    contentDescription = "Odśwież",
-                                    tint = TextMuted,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
+                            HorizontalDivider(color = SurfaceElevated)
                         }
-                        HorizontalDivider(color = SurfaceElevated)
                     }
                 }
             },
@@ -944,7 +998,7 @@ private fun IrssiDroidApp(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                .padding(horizontal = 10.dp, vertical = if (isLandscape) 4.dp else 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             OutlinedTextField(
@@ -960,7 +1014,7 @@ private fun IrssiDroidApp(
                                 },
                                 enabled = activeChannel != null,
                                 modifier = Modifier.weight(1f),
-                                maxLines = 4,
+                                maxLines = if (isLandscape) 2 else 4,
                                 shape = RoundedCornerShape(14.dp),
                                 colors = OutlinedTextFieldDefaults.colors(
                                     focusedBorderColor = AccentBlue,
@@ -1094,6 +1148,118 @@ private fun IrssiDroidApp(
                     }
                 }
             }
+        }
+    }
+
+    if (isLandscape) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(BgDark)
+                .displayCutoutPadding()
+        ) {
+            Surface(
+                color = SurfaceDark,
+                modifier = Modifier.width(220.dp).fillMaxHeight()
+            ) {
+                ChannelDrawerContent(
+                    wsState = wsState,
+                    irssiConnected = irssiConnected,
+                    channels = channels,
+                    activeChannel = activeChannel,
+                    onSelect = { ch -> client.selectChannel(ch) },
+                    onLongPress = { ch -> drawerActionChannel = ch },
+                    onNew = { showNewDialog = true },
+                    onNotifications = {
+                        client.fetchNotifySettings()
+                        showNotifyDialog = true
+                    },
+                    onSettings = { showSettings = true },
+                    onOpenAutoop = {
+                        client.fetchAutoop()
+                        showAutoopDialog = true
+                    },
+                    onOpenScripts = {
+                        client.fetchScripts()
+                        showScriptsDialog = true
+                    },
+                    onOpenLogs = {
+                        client.fetchLogs()
+                        showLogsDialog = true
+                    },
+                    onOpenMarks = {
+                        client.fetchMarks()
+                        showMarksListDialog = true
+                    },
+                    onOpenThemes = { showThemeDialog = true },
+                    onReconnect = { client.connect() },
+                    onExit = onExitApp
+                )
+            }
+            Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(SurfaceElevated))
+            Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                MainChatScaffold(showMenuButton = false)
+            }
+        }
+    } else {
+        ModalNavigationDrawer(
+            drawerState = drawerState,
+            drawerContent = {
+                ModalDrawerSheet(
+                    drawerContainerColor = SurfaceDark,
+                    modifier = Modifier.width(300.dp)
+                ) {
+                    ChannelDrawerContent(
+                        wsState = wsState,
+                        irssiConnected = irssiConnected,
+                        channels = channels,
+                        activeChannel = activeChannel,
+                        onSelect = { ch ->
+                            client.selectChannel(ch)
+                            scope.launch { drawerState.close() }
+                        },
+                        onLongPress = { ch -> drawerActionChannel = ch },
+                        onNew = { showNewDialog = true },
+                        onNotifications = {
+                            scope.launch { drawerState.close() }
+                            client.fetchNotifySettings()
+                            showNotifyDialog = true
+                        },
+                        onSettings = {
+                            scope.launch { drawerState.close() }
+                            showSettings = true
+                        },
+                        onOpenAutoop = {
+                            scope.launch { drawerState.close() }
+                            client.fetchAutoop()
+                            showAutoopDialog = true
+                        },
+                        onOpenScripts = {
+                            scope.launch { drawerState.close() }
+                            client.fetchScripts()
+                            showScriptsDialog = true
+                        },
+                        onOpenLogs = {
+                            scope.launch { drawerState.close() }
+                            client.fetchLogs()
+                            showLogsDialog = true
+                        },
+                        onOpenMarks = {
+                            scope.launch { drawerState.close() }
+                            client.fetchMarks()
+                            showMarksListDialog = true
+                        },
+                        onOpenThemes = {
+                            scope.launch { drawerState.close() }
+                            showThemeDialog = true
+                        },
+                        onReconnect = { client.connect() },
+                        onExit = onExitApp
+                    )
+                }
+            }
+        ) {
+            MainChatScaffold(showMenuButton = true)
         }
     }
 
@@ -1325,7 +1491,7 @@ private fun IrssiDroidApp(
                 text = {
                     Column(
                         modifier = Modifier
-                            .heightIn(max = 460.dp)
+                            .heightIn(max = DialogMaxHeight)
                             .verticalScroll(rememberScrollState())
                     ) {
                         Text("ROZMOWA I INFO", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = TextMuted, modifier = Modifier.padding(bottom = 2.dp))
@@ -1797,7 +1963,7 @@ private fun IrssiDroidApp(
             text = {
                 Column(
                     modifier = Modifier
-                        .heightIn(max = 460.dp)
+                        .heightIn(max = DialogMaxHeight)
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
@@ -2017,7 +2183,7 @@ private fun ChannelSettingsDialog(
         text = {
             Column(
                 modifier = Modifier
-                    .heightIn(max = 460.dp)
+                    .heightIn(max = DialogMaxHeight)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -2762,7 +2928,7 @@ private fun AutoopDialog(
         text = {
             Column(
                 modifier = Modifier
-                    .heightIn(max = 460.dp)
+                    .heightIn(max = DialogMaxHeight)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -2905,6 +3071,9 @@ private fun ScriptsDialog(
     var helpScript by remember { mutableStateOf<ScriptInfo?>(null) }
     val clipboardManager = LocalClipboardManager.current
     val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    DialogMaxHeight = if (isLandscape) 240.dp else 460.dp
 
     LaunchedEffect(tab) {
         if (tab == 1 && catalog.isEmpty()) {
@@ -3443,7 +3612,7 @@ private fun NickMarkDialog(
         text = {
             Column(
                 modifier = Modifier
-                    .heightIn(max = 460.dp)
+                    .heightIn(max = DialogMaxHeight)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -3566,7 +3735,7 @@ private fun MarksListDialog(
         containerColor = SurfaceDark,
         title = { Text("Oznaczone nicki (${marks.size})", color = AccentGreen, fontSize = 17.sp) },
         text = {
-            Column(modifier = Modifier.heightIn(max = 460.dp)) {
+            Column(modifier = Modifier.heightIn(max = DialogMaxHeight)) {
                 if (marks.isNotEmpty()) {
                     OutlinedTextField(
                         value = search,
