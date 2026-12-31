@@ -1098,12 +1098,15 @@ Irssi::signal_add('message nick', sub {
     }
 });
 
-Irssi::signal_add_last('message irc mode', sub {
-    my ($server, $channel, $nick, $addr, $mode) = @_;
+Irssi::signal_add('event mode', sub {
+    my ($server, $data, $nick, $addr) = @_;
+    return unless defined $data && length $data;
+    my ($channel, $mode) = split(/\s+/, $data, 2);
+    return unless defined $channel && substr($channel, 0, 1) =~ /[#&+!]/;
+    return unless defined $mode && length $mode;
     my $m = safe_utf8($mode);
     my $n = safe_utf8($nick);
     my $tag = safe_utf8($server->{tag});
-    return unless defined $channel && substr($channel, 0, 1) =~ /[#&+!]/;
     my $label = "ustawił(a) tryb: $m";
     if ($m =~ /^\+o\s+(\S+)$/) {
         $label = "nadał(a) opa (@) dla $1";
