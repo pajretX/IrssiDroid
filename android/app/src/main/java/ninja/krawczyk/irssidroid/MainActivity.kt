@@ -71,6 +71,7 @@ import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -502,6 +503,7 @@ private fun IrssiDroidApp(
 
     var showSettings by remember { mutableStateOf(!client.hasCredentials()) }
     var showAppMenu by remember { mutableStateOf(false) }
+    var returnToAppMenu by remember { mutableStateOf(false) }
     var showNewDialog by remember { mutableStateOf(false) }
     var showNickSheet by remember { mutableStateOf(false) }
     var showNotifyDialog by remember { mutableStateOf(false) }
@@ -555,8 +557,12 @@ private fun IrssiDroidApp(
             onSave = { url, tok ->
                 client.saveAndConnect(url, tok)
                 showSettings = false
+                if (returnToAppMenu) { returnToAppMenu = false; showAppMenu = true }
             },
-            onCancel = if (client.hasCredentials()) ({ showSettings = false }) else null
+            onCancel = if (client.hasCredentials()) ({
+                showSettings = false
+                if (returnToAppMenu) { returnToAppMenu = false; showAppMenu = true }
+            }) else null
         )
         return
     }
@@ -1232,32 +1238,38 @@ private fun IrssiDroidApp(
                     Text("POWIADOMIENIA I WYGLĄD", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = TextMuted)
                     MenuActionRow("Powiadomienia (Ntfy)", color = HighlightBar) {
                         showAppMenu = false
+                        returnToAppMenu = true
                         client.fetchNotifySettings()
                         showNotifyDialog = true
                     }
                     MenuActionRow("Kolory i alerty", color = AccentGreen) {
                         showAppMenu = false
+                        returnToAppMenu = true
                         client.fetchMarks()
                         showMarksListDialog = true
                     }
                     MenuActionRow("Motyw kolorystyczny") {
                         showAppMenu = false
+                        returnToAppMenu = true
                         showThemeDialog = true
                     }
                     HorizontalDivider(color = SurfaceElevated, modifier = Modifier.padding(vertical = 6.dp))
                     Text("IRSSI", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = TextMuted)
                     MenuActionRow("Lista autoop") {
                         showAppMenu = false
+                        returnToAppMenu = true
                         client.fetchAutoop()
                         showAutoopDialog = true
                     }
                     MenuActionRow("Skrypty i katalog") {
                         showAppMenu = false
+                        returnToAppMenu = true
                         client.fetchScripts()
                         showScriptsDialog = true
                     }
                     MenuActionRow("Logi irssi") {
                         showAppMenu = false
+                        returnToAppMenu = true
                         client.fetchLogs()
                         showLogsDialog = true
                     }
@@ -1265,6 +1277,7 @@ private fun IrssiDroidApp(
                     Text("POŁĄCZENIE", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = TextMuted)
                     MenuActionRow("Serwer i token") {
                         showAppMenu = false
+                        returnToAppMenu = true
                         showSettings = true
                     }
                     MenuActionRow("Wyjdź z aplikacji", color = AccentRed) {
@@ -1340,7 +1353,10 @@ private fun IrssiDroidApp(
         NotificationSettingsDialog(
             initial = notifySettings,
             statusMessage = notifyStatus,
-            onDismiss = { showNotifyDialog = false },
+            onDismiss = {
+                showNotifyDialog = false
+                if (returnToAppMenu) { returnToAppMenu = false; showAppMenu = true }
+            },
             onSave = { client.saveNotifySettings(it) },
             onTest = { client.sendTestNotification() }
         )
@@ -1448,7 +1464,7 @@ private fun IrssiDroidApp(
                     color = TextMuted
                 )
                 Spacer(Modifier.height(10.dp))
-                LazyColumn(modifier = Modifier.heightIn(max = 400.dp)) {
+                LazyColumn(modifier = Modifier.heightIn(max = DialogMaxHeight)) {
                     items(nicklist, key = { it.nick }) { n ->
                         Row(
                             modifier = Modifier
@@ -1778,6 +1794,7 @@ private fun IrssiDroidApp(
             onDismiss = {
                 showAutoopDialog = false
                 prefillAutoop = null
+                if (returnToAppMenu) { returnToAppMenu = false; showAppMenu = true }
             },
             onAdd = { mask, chans, dyn -> client.addAutoop(mask, chans, dyn) },
             onUpdate = { idx, mask, chans, dyn -> client.updateAutoop(idx, mask, chans, dyn) },
@@ -1864,7 +1881,10 @@ private fun IrssiDroidApp(
             scripts = scripts,
             catalog = catalogScripts,
             catalogLoading = catalogLoading,
-            onDismiss = { showScriptsDialog = false },
+            onDismiss = {
+                showScriptsDialog = false
+                if (returnToAppMenu) { returnToAppMenu = false; showAppMenu = true }
+            },
             onRefresh = { client.fetchScripts() },
             onAction = { name, action -> client.runScriptAction(name, action) },
             onToggleAutorun = { name, enabled -> client.setScriptAutorun(name, enabled) },
@@ -1915,7 +1935,10 @@ private fun IrssiDroidApp(
             archives = logArchives,
             totalBytes = logsTotalBytes,
             searchHits = logSearchHits,
-            onDismiss = { showLogsDialog = false },
+            onDismiss = {
+                showLogsDialog = false
+                if (returnToAppMenu) { returnToAppMenu = false; showAppMenu = true }
+            },
             onRefresh = { client.fetchLogs() },
             onToggle = { net, tgt, enabled -> client.toggleLog(net, tgt, enabled) },
             onArchive = { net, tgt -> client.archiveLog(net, tgt) },
@@ -1932,7 +1955,10 @@ private fun IrssiDroidApp(
     if (showMarksListDialog) {
         MarksListDialog(
             marks = nickMarks,
-            onDismiss = { showMarksListDialog = false },
+            onDismiss = {
+                showMarksListDialog = false
+                if (returnToAppMenu) { returnToAppMenu = false; showAppMenu = true }
+            },
             onEdit = { m ->
                 showMarksListDialog = false
                 markDialogTarget = Triple(m.network, m.scopeTarget, m.nick)
@@ -1949,10 +1975,14 @@ private fun IrssiDroidApp(
     if (showThemeDialog) {
         ThemePickerDialog(
             current = themeId,
-            onDismiss = { showThemeDialog = false },
+            onDismiss = {
+                showThemeDialog = false
+                if (returnToAppMenu) { returnToAppMenu = false; showAppMenu = true }
+            },
             onSelect = { id ->
                 client.setTheme(id)
                 showThemeDialog = false
+                if (returnToAppMenu) { returnToAppMenu = false; showAppMenu = true }
             }
         )
     }
@@ -2186,6 +2216,8 @@ private fun ChannelSettingsDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier.fillMaxWidth(0.9f),
         containerColor = SurfaceDark,
         title = {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
@@ -2677,10 +2709,17 @@ private fun NotificationSettingsDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier.fillMaxWidth(0.9f),
         containerColor = SurfaceDark,
         title = { Text("Powiadomienia (Ntfy)", color = TextPrimary) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = DialogMaxHeight)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 SwitchRow("Włącz powiadomienia Ntfy", enabled) { enabled = it }
                 SwitchRow("Wiadomości prywatne (PM)", notifyPm, enabled) { notifyPm = it }
                 SwitchRow("Highlight nicka / słowa kluczowe", notifyHighlight, enabled) { notifyHighlight = it }
@@ -2892,6 +2931,8 @@ private fun AutoopDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier.fillMaxWidth(0.9f),
         containerColor = SurfaceDark,
         title = { Text("Lista autoop (${entries.size})", color = AccentBlue) },
         text = {
@@ -3052,6 +3093,8 @@ private fun ScriptsDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier.fillMaxWidth(0.9f),
         containerColor = SurfaceDark,
         title = {
             Row(
@@ -3066,7 +3109,7 @@ private fun ScriptsDialog(
             }
         },
         text = {
-            Column(modifier = Modifier.heightIn(max = 480.dp)) {
+            Column(modifier = Modifier.heightIn(max = DialogMaxHeight)) {
                 TabRow(selectedTabIndex = tab, containerColor = SurfaceDark, contentColor = AccentBlue) {
                     Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Zainstalowane", fontSize = 12.sp) })
                     Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Katalog", fontSize = 12.sp) })
@@ -3271,7 +3314,7 @@ private fun ScriptsDialog(
             text = {
                 Column(
                     modifier = Modifier
-                        .heightIn(max = 420.dp)
+                        .heightIn(max = DialogMaxHeight)
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -3329,7 +3372,11 @@ private fun ThemePickerDialog(
         containerColor = SurfaceDark,
         title = { Text("Motyw kolorystyczny", color = AccentBlue) },
         text = {
-            Column {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = DialogMaxHeight)
+                    .verticalScroll(rememberScrollState())
+            ) {
                 AppThemeId.entries.forEach { id ->
                     val p = paletteFor(id)
                     Row(
@@ -3393,6 +3440,8 @@ private fun LogsDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier.fillMaxWidth(0.9f),
         containerColor = SurfaceDark,
         title = {
             Row(
@@ -3410,7 +3459,7 @@ private fun LogsDialog(
             }
         },
         text = {
-            Column(modifier = Modifier.heightIn(max = 480.dp)) {
+            Column(modifier = Modifier.heightIn(max = DialogMaxHeight)) {
                 TabRow(selectedTabIndex = tab, containerColor = SurfaceDark, contentColor = AccentBlue) {
                     Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Aktywne", fontSize = 12.sp) })
                     Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Archiwum", fontSize = 12.sp) })
@@ -3701,6 +3750,8 @@ private fun MarksListDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier.fillMaxWidth(0.9f),
         containerColor = SurfaceDark,
         title = { Text("Oznaczone nicki (${marks.size})", color = AccentGreen, fontSize = 17.sp) },
         text = {
