@@ -2151,10 +2151,16 @@ private fun DrawerContextDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier.fillMaxWidth(0.9f),
         containerColor = SurfaceDark,
-        title = { Text(channel.target, color = TextPrimary) },
+        title = { Text(channel.target, color = TextPrimary, fontSize = 17.sp) },
         text = {
-            Column {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = DialogMaxHeight)
+                    .verticalScroll(rememberScrollState())
+            ) {
                 if (channel.isPm) {
                     MenuActionRow("Whois", onClick = onWhois)
                     MenuActionRow("Wyślij plik (DCC)", color = AccentBlue, onClick = onDccSend)
@@ -2817,16 +2823,22 @@ private fun ChannelNotifyDialog(
     )
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier.fillMaxWidth(0.9f),
         containerColor = SurfaceDark,
-        title = { Text("Powiadomienia: ${channel.target}", color = TextPrimary) },
+        title = { Text("Powiadomienia: ${channel.target}", color = TextPrimary, fontSize = 17.sp) },
         text = {
-            Column {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = DialogMaxHeight)
+                    .verticalScroll(rememberScrollState())
+            ) {
                 options.forEach { (mode, label) ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable { onSelectMode(mode) }
-                            .padding(vertical = 8.dp),
+                            .padding(vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         RadioButton(
@@ -3633,6 +3645,8 @@ private fun NickMarkDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier.fillMaxWidth(0.9f),
         containerColor = SurfaceDark,
         title = { Text("Oznacz i obserwuj: $nick", color = previewColor, fontSize = 16.sp) },
         text = {
@@ -3880,10 +3894,16 @@ private fun NewTargetDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier.fillMaxWidth(0.9f),
         containerColor = SurfaceDark,
-        title = { Text("Dołącz do kanału / Nowy PM", color = TextPrimary) },
+        title = { Text("Dołącz do kanału / Nowy PM", color = TextPrimary, fontSize = 17.sp) },
         text = {
-            Column {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = DialogMaxHeight)
+                    .verticalScroll(rememberScrollState())
+            ) {
                 OutlinedTextField(
                     value = network,
                     onValueChange = { network = it },
