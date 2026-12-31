@@ -955,6 +955,10 @@ Irssi::signal_add_last('message irc own_action', sub {
 Irssi::signal_add_last('message irc notice', sub {
     my ($server, $msg, $nick, $address, $target) = @_;
     return unless defined $nick && length $nick;
+    # Skip server host notices (e.g. sasl.irc.atw.hu TLS/cloak notices) so they don't open fake PMs
+    return if index($nick, '.') >= 0;
+    return if defined $server->{address} && lc($nick) eq lc($server->{address});
+    return if defined $server->{real_address} && lc($nick) eq lc($server->{real_address});
     my $is_pm = (!defined $target || substr($target, 0, 1) !~ /[#&+!]/) ? 1 : 0;
     send_event({
         type         => 'message',
@@ -1098,18 +1102,37 @@ Irssi::signal_add_last('message irc mode', sub {
     my ($server, $channel, $nick, $addr, $mode) = @_;
     my $m = safe_utf8($mode);
     my $n = safe_utf8($nick);
+    my $tag = safe_utf8($server->{tag});
     return unless defined $channel && substr($channel, 0, 1) =~ /[#&+!]/;
+    my $label = "ustawił(a) tryb: $m";
+    if ($m =~ /^\+o\s+(\S+)$/) {
+        $label = "nadał(a) opa (@) dla $1";
+    } elsif ($m =~ /^-o\s+(\S+)$/) {
+        $label = "odebrał(a) opa (@) użytkownikowi $1";
+    } elsif ($m =~ /^\+v\s+(\S+)$/) {
+        $label = "nadał(a) voice (+) dla $1";
+    } elsif ($m =~ /^-v\s+(\S+)$/) {
+        $label = "odebrał(a) voice (+) użytkownikowi $1";
+    } elsif ($m =~ /^\+h\s+(\S+)$/) {
+        $label = "nadał(a) halfop (%) dla $1";
+    } elsif ($m =~ /^-h\s+(\S+)$/) {
+        $label = "odebrał(a) halfop (%) użytkownikowi $1";
+    }
     send_event({
         type         => 'message',
-        network      => safe_utf8($server->{tag}),
+        network      => $tag,
         target       => safe_utf8($channel),
         nick         => length($n) ? $n : '*',
-        text         => "ustawił(a) tryb: $m",
+        text         => $label,
         kind         => 'event',
         is_pm        => JSON::PP::false,
         is_highlight => JSON::PP::false,
         ts           => now_ms(),
     });
+    # Push refreshed nicklist immediately so role colors & prefixes update live
+    Irssi::timeout_add_once(200, sub {
+        send_event(build_names_payload($tag, safe_utf8($channel)));
+    }, undef);
 });
 
 Irssi::signal_add_last('message invite', sub {
