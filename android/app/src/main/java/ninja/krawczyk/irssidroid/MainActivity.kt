@@ -501,6 +501,7 @@ private fun IrssiDroidApp(
     val otrInfoText by client.otrInfoText.collectAsState()
 
     var showSettings by remember { mutableStateOf(!client.hasCredentials()) }
+    var showAppMenu by remember { mutableStateOf(false) }
     var showNewDialog by remember { mutableStateOf(false) }
     var showNickSheet by remember { mutableStateOf(false) }
     var showNotifyDialog by remember { mutableStateOf(false) }
@@ -1155,49 +1156,30 @@ private fun IrssiDroidApp(
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .background(BgDark)
+                .background(SurfaceDark)
+                .statusBarsPadding()
+                .navigationBarsPadding()
                 .displayCutoutPadding()
         ) {
             Surface(
                 color = SurfaceDark,
-                modifier = Modifier.width(220.dp).fillMaxHeight()
+                modifier = Modifier.width(210.dp).fillMaxHeight()
             ) {
                 ChannelDrawerContent(
                     wsState = wsState,
                     irssiConnected = irssiConnected,
                     channels = channels,
                     activeChannel = activeChannel,
+                    compact = true,
                     onSelect = { ch -> client.selectChannel(ch) },
                     onLongPress = { ch -> drawerActionChannel = ch },
                     onNew = { showNewDialog = true },
-                    onNotifications = {
-                        client.fetchNotifySettings()
-                        showNotifyDialog = true
-                    },
-                    onSettings = { showSettings = true },
-                    onOpenAutoop = {
-                        client.fetchAutoop()
-                        showAutoopDialog = true
-                    },
-                    onOpenScripts = {
-                        client.fetchScripts()
-                        showScriptsDialog = true
-                    },
-                    onOpenLogs = {
-                        client.fetchLogs()
-                        showLogsDialog = true
-                    },
-                    onOpenMarks = {
-                        client.fetchMarks()
-                        showMarksListDialog = true
-                    },
-                    onOpenThemes = { showThemeDialog = true },
-                    onReconnect = { client.connect() },
-                    onExit = onExitApp
+                    onOpenMenu = { showAppMenu = true },
+                    onReconnect = { client.connect() }
                 )
             }
             Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(SurfaceElevated))
-            Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+            Box(modifier = Modifier.weight(1f).fillMaxHeight().background(BgDark)) {
                 MainChatScaffold(showMenuButton = false)
             }
         }
@@ -1214,47 +1196,18 @@ private fun IrssiDroidApp(
                         irssiConnected = irssiConnected,
                         channels = channels,
                         activeChannel = activeChannel,
+                        compact = false,
                         onSelect = { ch ->
                             client.selectChannel(ch)
                             scope.launch { drawerState.close() }
                         },
                         onLongPress = { ch -> drawerActionChannel = ch },
                         onNew = { showNewDialog = true },
-                        onNotifications = {
+                        onOpenMenu = {
                             scope.launch { drawerState.close() }
-                            client.fetchNotifySettings()
-                            showNotifyDialog = true
+                            showAppMenu = true
                         },
-                        onSettings = {
-                            scope.launch { drawerState.close() }
-                            showSettings = true
-                        },
-                        onOpenAutoop = {
-                            scope.launch { drawerState.close() }
-                            client.fetchAutoop()
-                            showAutoopDialog = true
-                        },
-                        onOpenScripts = {
-                            scope.launch { drawerState.close() }
-                            client.fetchScripts()
-                            showScriptsDialog = true
-                        },
-                        onOpenLogs = {
-                            scope.launch { drawerState.close() }
-                            client.fetchLogs()
-                            showLogsDialog = true
-                        },
-                        onOpenMarks = {
-                            scope.launch { drawerState.close() }
-                            client.fetchMarks()
-                            showMarksListDialog = true
-                        },
-                        onOpenThemes = {
-                            scope.launch { drawerState.close() }
-                            showThemeDialog = true
-                        },
-                        onReconnect = { client.connect() },
-                        onExit = onExitApp
+                        onReconnect = { client.connect() }
                     )
                 }
             }
@@ -1264,6 +1217,68 @@ private fun IrssiDroidApp(
     }
 
     // --- Dialogs & Sheets ---
+
+    if (showAppMenu) {
+        AlertDialog(
+            onDismissRequest = { showAppMenu = false },
+            containerColor = SurfaceDark,
+            title = { Text("Ustawienia i narzędzia", color = AccentBlue, fontSize = 17.sp) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = DialogMaxHeight)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Text("POWIADOMIENIA I WYGLĄD", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = TextMuted)
+                    MenuActionRow("Powiadomienia (Ntfy)", color = HighlightBar) {
+                        showAppMenu = false
+                        client.fetchNotifySettings()
+                        showNotifyDialog = true
+                    }
+                    MenuActionRow("Kolory i alerty", color = AccentGreen) {
+                        showAppMenu = false
+                        client.fetchMarks()
+                        showMarksListDialog = true
+                    }
+                    MenuActionRow("Motyw kolorystyczny") {
+                        showAppMenu = false
+                        showThemeDialog = true
+                    }
+                    HorizontalDivider(color = SurfaceElevated, modifier = Modifier.padding(vertical = 6.dp))
+                    Text("IRSSI", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = TextMuted)
+                    MenuActionRow("Lista autoop") {
+                        showAppMenu = false
+                        client.fetchAutoop()
+                        showAutoopDialog = true
+                    }
+                    MenuActionRow("Skrypty i katalog") {
+                        showAppMenu = false
+                        client.fetchScripts()
+                        showScriptsDialog = true
+                    }
+                    MenuActionRow("Logi irssi") {
+                        showAppMenu = false
+                        client.fetchLogs()
+                        showLogsDialog = true
+                    }
+                    HorizontalDivider(color = SurfaceElevated, modifier = Modifier.padding(vertical = 6.dp))
+                    Text("POŁĄCZENIE", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = TextMuted)
+                    MenuActionRow("Serwer i token") {
+                        showAppMenu = false
+                        showSettings = true
+                    }
+                    MenuActionRow("Wyjdź z aplikacji", color = AccentRed) {
+                        showAppMenu = false
+                        onExitApp()
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showAppMenu = false }) { Text("Zamknij") }
+            }
+        )
+    }
 
     drawerActionChannel?.let { ch ->
         DrawerContextDialog(
@@ -2317,50 +2332,51 @@ private fun ChannelDrawerContent(
     irssiConnected: Boolean,
     channels: List<ChannelInfo>,
     activeChannel: ChannelInfo?,
+    compact: Boolean = false,
     onSelect: (ChannelInfo) -> Unit,
     onLongPress: (ChannelInfo) -> Unit,
     onNew: () -> Unit,
-    onNotifications: () -> Unit,
-    onSettings: () -> Unit,
-    onOpenAutoop: () -> Unit,
-    onOpenScripts: () -> Unit,
-    onOpenLogs: () -> Unit,
-    onOpenMarks: () -> Unit,
-    onOpenThemes: () -> Unit,
-    onReconnect: () -> Unit,
-    onExit: () -> Unit
+    onOpenMenu: () -> Unit,
+    onReconnect: () -> Unit
 ) {
     val chans = channels.filter { !it.isPm }
     val pms = channels.filter { it.isPm }
 
-    Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
+    Column(modifier = Modifier.fillMaxSize().then(if (compact) Modifier else Modifier.statusBarsPadding().navigationBarsPadding())) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = if (compact) 10.dp else 14.dp, vertical = if (compact) 6.dp else 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Column(modifier = Modifier.clickable { onReconnect() }) {
-                Text("IrssiDroid", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+            Column(modifier = Modifier.weight(1f).clickable { onReconnect() }) {
+                Text(
+                    "IrssiDroid",
+                    fontSize = if (compact) 15.sp else 19.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
                 Text(
                     text = when {
-                        wsState == ConnectionState.CONNECTED && irssiConnected -> "Połączony z irssi"
-                        wsState == ConnectionState.CONNECTED -> "Serwer OK, irssi offline"
+                        wsState == ConnectionState.CONNECTED && irssiConnected -> "Połączony"
+                        wsState == ConnectionState.CONNECTED -> "irssi offline"
                         wsState == ConnectionState.CONNECTING -> "Łączenie..."
-                        else -> "Rozłączony (dotknij, aby ponowić)"
+                        else -> "Rozłączony"
                     },
-                    fontSize = 11.sp,
-                    color = if (wsState == ConnectionState.CONNECTED && irssiConnected) AccentGreen else HighlightBar
+                    fontSize = 10.sp,
+                    color = if (wsState == ConnectionState.CONNECTED && irssiConnected) AccentGreen else HighlightBar,
+                    maxLines = 1
                 )
             }
-            Row {
-                IconButton(onClick = onNew) {
-                    Icon(Icons.Default.Add, contentDescription = "Nowy kanał / PM", tint = AccentBlue)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onNew, modifier = Modifier.size(if (compact) 32.dp else 38.dp)) {
+                    Icon(Icons.Default.Add, contentDescription = "Nowy kanał / PM", tint = AccentBlue, modifier = Modifier.size(if (compact) 18.dp else 22.dp))
                 }
-                IconButton(onClick = onNotifications) {
-                    Icon(Icons.Default.Notifications, contentDescription = "Powiadomienia Ntfy", tint = HighlightBar)
-                }
-                IconButton(onClick = onSettings) {
-                    Icon(Icons.Default.Settings, contentDescription = "Ustawienia", tint = TextMuted)
+                IconButton(onClick = onOpenMenu, modifier = Modifier.size(if (compact) 32.dp else 38.dp)) {
+                    Icon(Icons.Default.Settings, contentDescription = "Ustawienia i narzędzia", tint = TextPrimary, modifier = Modifier.size(if (compact) 18.dp else 22.dp))
                 }
             }
         }
@@ -2375,6 +2391,7 @@ private fun ChannelDrawerContent(
                     ChannelRow(
                         ch,
                         isSelected = ch.key == activeChannel?.key,
+                        compact = compact,
                         onClick = { onSelect(ch) },
                         onLongClick = { onLongPress(ch) }
                     )
@@ -2387,60 +2404,11 @@ private fun ChannelDrawerContent(
                 ChannelRow(
                     ch,
                     isSelected = ch.key == activeChannel?.key,
+                    compact = compact,
                     onClick = { onSelect(ch) },
                     onLongClick = { onLongPress(ch) }
                 )
             }
-        }
-        HorizontalDivider(color = SurfaceElevated)
-        Column(modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 4.dp, vertical = 2.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly
-            ) {
-                TextButton(onClick = onOpenAutoop) {
-                    Text("Autoop", fontSize = 11.sp, color = AccentBlue)
-                }
-                TextButton(onClick = onOpenScripts) {
-                    Text("Skrypty", fontSize = 11.sp, color = AccentBlue)
-                }
-                TextButton(onClick = onOpenLogs) {
-                    Text("Logi", fontSize = 11.sp, color = AccentBlue)
-                }
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 4.dp, vertical = 0.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly
-            ) {
-                TextButton(onClick = onOpenMarks) {
-                    Text("Kolory i alerty", fontSize = 11.sp, color = AccentGreen)
-                }
-                TextButton(onClick = onOpenThemes) {
-                    Text("Motyw", fontSize = 11.sp, color = AccentBlue)
-                }
-            }
-        }
-        HorizontalDivider(color = SurfaceElevated)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .clickable { onExit() }
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(
-                Icons.AutoMirrored.Filled.ExitToApp,
-                contentDescription = "Wyjdź z aplikacji",
-                tint = AccentRed,
-                modifier = Modifier.size(20.dp)
-            )
-            Spacer(Modifier.width(12.dp))
-            Text("Wyjdź z aplikacji", color = AccentRed, fontSize = 14.sp, fontWeight = FontWeight.Medium)
         }
     }
 }
@@ -2449,10 +2417,10 @@ private fun ChannelDrawerContent(
 private fun SectionLabel(title: String) {
     Text(
         text = title,
-        fontSize = 11.sp,
+        fontSize = 10.sp,
         fontWeight = FontWeight.Bold,
         color = TextMuted,
-        modifier = Modifier.padding(start = 16.dp, top = 14.dp, bottom = 6.dp)
+        modifier = Modifier.padding(start = 12.dp, top = 8.dp, bottom = 4.dp)
     )
 }
 
@@ -2461,6 +2429,7 @@ private fun SectionLabel(title: String) {
 private fun ChannelRow(
     ch: ChannelInfo,
     isSelected: Boolean,
+    compact: Boolean = false,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
@@ -2469,7 +2438,7 @@ private fun ChannelRow(
             .fillMaxWidth()
             .background(if (isSelected) SurfaceElevated else Color.Transparent)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(horizontal = 16.dp, vertical = 11.dp),
+            .padding(horizontal = if (compact) 10.dp else 16.dp, vertical = if (compact) 7.dp else 11.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = Modifier.weight(1f)) {
