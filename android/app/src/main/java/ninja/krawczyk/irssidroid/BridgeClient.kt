@@ -1456,7 +1456,10 @@ class BridgeClient(private val context: Context) {
                     name = o.optString("name"),
                     autorun = o.optBoolean("autorun", false),
                     loaded = o.optBoolean("loaded", false),
-                    protected = o.optBoolean("protected", false)
+                    protected = o.optBoolean("protected", false),
+                    description = o.optString("description", ""),
+                    version = o.optString("version", ""),
+                    commands = parseStringArray(o.optJSONArray("commands"))
                 )
             )
         }

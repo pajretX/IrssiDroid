@@ -1744,11 +1744,19 @@ private fun IrssiDroidApp(
     }
 
     whoisInfo?.let { w ->
-        val chanTokens = w.channels
+        val chanEntries = w.channels
             .split(Regex("""\s+"""))
-            .map { it.trim().trimStart('@', '%', '+', '~', '&') }
-            .filter { it.startsWith("#") || it.startsWith("&") }
-            .distinct()
+            .map { it.trim() }
+            .filter { token ->
+                val clean = token.trimStart('@', '%', '+', '~', '&')
+                clean.startsWith("#") || clean.startsWith("&")
+            }
+            .map { token ->
+                val clean = token.trimStart('@', '%', '+', '~', '&')
+                val prefix = token.substring(0, token.length - clean.length)
+                prefix to clean
+            }
+            .distinctBy { it.second.lowercase() }
         AlertDialog(
             onDismissRequest = { client.clearWhois() },
             containerColor = SurfaceDark,
@@ -1771,20 +1779,39 @@ private fun IrssiDroidApp(
                     if (w.away.isNotBlank()) WhoisRow("Away", w.away)
                     if (w.idle.isNotBlank()) WhoisRow("Bezczynność", w.idle)
                     if (w.signon.isNotBlank()) WhoisRow("Zalogowany od", w.signon)
-                    if (chanTokens.isNotEmpty()) {
+                    if (chanEntries.isNotEmpty()) {
                         Spacer(Modifier.height(4.dp))
                         Text("Kanały (kliknij, aby otworzyć menu):", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            chanTokens.forEach { chName ->
-                                Text(
-                                    text = chName,
-                                    color = AccentBlue,
-                                    fontSize = 13.sp,
-                                    textDecoration = TextDecoration.Underline,
+                            chanEntries.forEach { (prefix, chName) ->
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier
                                         .clickable { whoisChannelAction = w.network to chName }
                                         .padding(vertical = 3.dp)
-                                )
+                                ) {
+                                    if (prefix.isNotEmpty()) {
+                                        val prefixColor = when {
+                                            prefix.contains('@') -> OpColor
+                                            prefix.contains('%') -> HalfopColor
+                                            prefix.contains('+') -> VoiceColor
+                                            else -> AccentBlue
+                                        }
+                                        Text(
+                                            text = prefix,
+                                            color = prefixColor,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 13.sp
+                                        )
+                                    }
+                                    Text(
+                                        text = chName,
+                                        color = AccentBlue,
+                                        fontSize = 13.sp,
+                                        textDecoration = TextDecoration.Underline
+                                    )
+                                }
                             }
                         }
                     }
@@ -2841,6 +2868,9 @@ private fun ScriptsDialog(
 ) {
     var tab by remember { mutableIntStateOf(0) }
     var search by remember { mutableStateOf("") }
+    var helpScript by remember { mutableStateOf<ScriptInfo?>(null) }
+    val clipboardManager = LocalClipboardManager.current
+    val context = LocalContext.current
 
     LaunchedEffect(tab) {
         if (tab == 1 && catalog.isEmpty()) {
@@ -2922,35 +2952,43 @@ private fun ScriptsDialog(
                                         horizontalArrangement = Arrangement.SpaceEvenly,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
+                                        if (s.description.isNotBlank() || s.commands.isNotEmpty()) {
+                                            TextButton(
+                                                onClick = { helpScript = s },
+                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                                            ) {
+                                                Text("Komendy", fontSize = 11.sp, color = TextPrimary, maxLines = 1)
+                                            }
+                                        }
                                         if (s.loaded) {
                                             TextButton(
                                                 onClick = { onAction(s.name, "reload") },
-                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
                                             ) {
-                                                Text("Przeładuj", fontSize = 12.sp, color = AccentBlue, maxLines = 1)
+                                                Text("Przeładuj", fontSize = 11.sp, color = AccentBlue, maxLines = 1)
                                             }
                                             if (!s.protected) {
                                                 TextButton(
                                                     onClick = { onAction(s.name, "unload") },
-                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
                                                 ) {
-                                                    Text("Wyładuj", fontSize = 12.sp, color = HighlightBar, maxLines = 1)
+                                                    Text("Wyładuj", fontSize = 11.sp, color = HighlightBar, maxLines = 1)
                                                 }
                                             }
                                         } else {
                                             TextButton(
                                                 onClick = { onAction(s.name, "load") },
-                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
                                             ) {
-                                                Text("Załaduj", fontSize = 12.sp, color = AccentGreen, maxLines = 1)
+                                                Text("Załaduj", fontSize = 11.sp, color = AccentGreen, maxLines = 1)
                                             }
                                         }
                                         if (!s.protected) {
                                             TextButton(
                                                 onClick = { onDelete(s.name) },
-                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
                                             ) {
-                                                Text("Usuń", fontSize = 12.sp, color = AccentRed, maxLines = 1)
+                                                Text("Usuń", fontSize = 11.sp, color = AccentRed, maxLines = 1)
                                             }
                                         }
                                     }
@@ -3045,6 +3083,67 @@ private fun ScriptsDialog(
             TextButton(onClick = onDismiss) { Text("Zamknij") }
         }
     )
+
+    helpScript?.let { hs ->
+        AlertDialog(
+            onDismissRequest = { helpScript = null },
+            containerColor = SurfaceDark,
+            title = {
+                Column {
+                    Text(hs.name, color = AccentBlue, fontFamily = FontFamily.Monospace, fontSize = 16.sp)
+                    if (hs.version.isNotBlank()) {
+                        Text("wersja ${hs.version}", color = TextMuted, fontSize = 11.sp)
+                    }
+                }
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (hs.description.isNotBlank()) {
+                        Text(hs.description, color = TextPrimary, fontSize = 13.sp)
+                    }
+                    if (hs.commands.isNotEmpty()) {
+                        HorizontalDivider(color = SurfaceElevated)
+                        Text(
+                            "Komendy (kliknij, aby skopiować):",
+                            color = TextMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        hs.commands.forEach { cmd ->
+                            Text(
+                                text = cmd,
+                                color = AccentGreen,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 13.sp,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        clipboardManager.setText(AnnotatedString(cmd))
+                                        Toast.makeText(context, "Skopiowano: $cmd", Toast.LENGTH_SHORT).show()
+                                    }
+                                    .padding(vertical = 4.dp)
+                            )
+                        }
+                    } else {
+                        Text(
+                            "Ten skrypt nie rejestruje żadnych własnych komend (działa automatycznie).",
+                            color = TextMuted,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { helpScript = null }) { Text("Zamknij") }
+            }
+        )
+    }
 }
 
 @Composable

@@ -1258,16 +1258,40 @@ def write_autoop_entries(entries: list[dict[str, Any]]) -> None:
     AUTOOP_FILE.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
 
+def extract_script_meta(path: Path) -> dict[str, Any]:
+    description = ""
+    version = ""
+    commands: list[str] = []
+    try:
+        src = path.read_text(encoding="utf-8", errors="replace")
+        m_ver = re.search(r'\$VERSION\s*=\s*["\']([^"\']+)["\']', src)
+        if m_ver:
+            version = m_ver.group(1).strip()
+        m_desc = re.search(r'description\s*=>\s*["\']([^"\']+)["\']', src)
+        if m_desc:
+            description = m_desc.group(1).strip()
+        for m_cmd in re.finditer(r'command_bind\s*\(\s*["\']([^"\']+)["\']', src):
+            cmd = m_cmd.group(1).strip().lstrip("/")
+            if cmd and f"/{cmd}" not in commands:
+                commands.append(f"/{cmd}")
+        commands.sort()
+    except Exception:
+        pass
+    return {"description": description, "version": version, "commands": commands}
+
+
 def build_scripts_list(loaded_set: set[str]) -> list[dict[str, Any]]:
     found: dict[str, dict[str, Any]] = {}
     if SCRIPTS_DIR.is_dir():
         for p in sorted(SCRIPTS_DIR.glob("*.pl")):
             mod = p.stem.lower()
+            meta = extract_script_meta(p)
             found[p.name] = {
                 "name": p.name,
                 "autorun": False,
                 "loaded": mod in loaded_set,
                 "protected": p.name == "irssi_bridge.pl",
+                **meta,
             }
         autorun = SCRIPTS_DIR / "autorun"
         if autorun.is_dir():
@@ -1276,11 +1300,13 @@ def build_scripts_list(loaded_set: set[str]) -> list[dict[str, Any]]:
                 if p.name in found:
                     found[p.name]["autorun"] = True
                 else:
+                    meta = extract_script_meta(p.resolve() if p.is_symlink() else p)
                     found[p.name] = {
                         "name": p.name,
                         "autorun": True,
                         "loaded": mod in loaded_set,
                         "protected": p.name == "irssi_bridge.pl",
+                        **meta,
                     }
     return sorted(found.values(), key=lambda x: x["name"].lower())
 

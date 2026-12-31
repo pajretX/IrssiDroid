@@ -97,7 +97,10 @@ data class ScriptInfo(
     val name: String,
     val autorun: Boolean,
     val loaded: Boolean,
-    val protected: Boolean = false
+    val protected: Boolean = false,
+    val description: String = "",
+    val version: String = "",
+    val commands: List<String> = emptyList()
 )
 
 data class CatalogScript(
