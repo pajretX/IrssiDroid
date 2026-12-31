@@ -1,0 +1,19 @@
+[Unit]
+Description=IrssiDroid Bridge API (irssi Unix socket <-> WebSocket/REST <-> Ntfy)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=YOUR_LINUX_USER
+Group=YOUR_LINUX_USER
+WorkingDirectory=/opt/irssi-bridge
+EnvironmentFile=/opt/irssi-bridge/.env
+RuntimeDirectory=irssi-bridge
+RuntimeDirectoryMode=0770
+ExecStart=/opt/irssi-bridge/.venv/bin/uvicorn app:app --host 127.0.0.1 --port 8787 --ws-ping-interval 60 --ws-ping-timeout 45
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

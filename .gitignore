@@ -1,0 +1,39 @@
+# Secrets & runtime configs
+.env
+*.env
+!.env.example
+
+# Databases & caches
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+scripts_catalog.json
+dcc_tmp/
+data/
+
+# Compiled binaries & local SDK configs
+*.apk
+*.aab
+*.keystore
+*.jks
+local.properties
+
+# Android / Gradle build artifacts
+android/.gradle/
+android/build/
+android/app/build/
+android/.idea/
+*.iml
+
+# Python virtualenvs & bytecode
+.venv/
+__pycache__/
+*.py[cod]
+
+# Backups & OS files
+*.bak
+*.log
+.DS_Store
+Thumbs.db
