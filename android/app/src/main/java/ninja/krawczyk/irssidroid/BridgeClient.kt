@@ -107,6 +107,17 @@ class BridgeClient(private val context: Context) {
     )
     val themeId: StateFlow<AppThemeId> = _themeId.asStateFlow()
 
+    private val _fontScale = MutableStateFlow(
+        prefs.getFloat("font_scale", 1.0f).coerceIn(0.7f, 2.0f)
+    )
+    val fontScale: StateFlow<Float> = _fontScale.asStateFlow()
+
+    fun setFontScale(scale: Float) {
+        val clamped = scale.coerceIn(0.7f, 2.0f)
+        _fontScale.value = clamped
+        prefs.edit().putFloat("font_scale", clamped).apply()
+    }
+
     private val _autoopEntries = MutableStateFlow<List<AutoopEntry>>(emptyList())
     val autoopEntries: StateFlow<List<AutoopEntry>> = _autoopEntries.asStateFlow()
 

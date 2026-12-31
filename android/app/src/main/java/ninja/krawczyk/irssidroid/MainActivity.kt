@@ -13,6 +13,10 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -40,6 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -475,6 +480,7 @@ private fun IrssiDroidApp(
     val notifySettings by client.notifySettings.collectAsState()
     val notifyStatus by client.notifyStatus.collectAsState()
     val themeId by client.themeId.collectAsState()
+    val fontScale by client.fontScale.collectAsState()
     val autoopEntries by client.autoopEntries.collectAsState()
     val scripts by client.scripts.collectAsState()
     val catalogScripts by client.catalogScripts.collectAsState()
@@ -988,6 +994,32 @@ private fun IrssiDroidApp(
                     .fillMaxSize()
                     .padding(padding)
                     .background(BgDark)
+                    .pointerInput(Unit) {
+                        detectTapGestures(
+                            onDoubleTap = {
+                                if (client.fontScale.value != 1.0f) {
+                                    client.setFontScale(1.0f)
+                                    Toast.makeText(context, "Rozmiar czcionki: domyślny (100%)", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        )
+                    }
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            do {
+                                val event = awaitPointerEvent()
+                                val pressedCount = event.changes.count { it.pressed }
+                                if (pressedCount >= 2) {
+                                    val zoom = event.calculateZoom()
+                                    if (zoom != 1.0f) {
+                                        client.setFontScale(client.fontScale.value * zoom)
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                }
+                            } while (event.changes.any { it.pressed })
+                        }
+                    }
             ) {
                 if (activeChannel == null) {
                     Column(
@@ -1042,6 +1074,7 @@ private fun IrssiDroidApp(
                                 msg = msg,
                                 nickItem = nickItem,
                                 mark = mark,
+                                fontScale = fontScale,
                                 onNickClick = { clickedNick ->
                                     val ch = activeChannel
                                     if (ch != null && !ch.isPm && !clickedNick.equals(ch.ownNick, ignoreCase = true) && clickedNick != "*") {
@@ -2378,6 +2411,7 @@ private fun MessageRow(
     msg: ChatMessage,
     nickItem: NickItem? = null,
     mark: NickMark? = null,
+    fontScale: Float = 1.0f,
     onNickClick: (String) -> Unit = {}
 ) {
     val timeStr = formatTime(msg.ts)
@@ -2423,12 +2457,12 @@ private fun MessageRow(
         }
 
         val line = buildAnnotatedString {
-            withStyle(SpanStyle(color = TextMuted, fontSize = 11.sp, fontFamily = FontFamily.Monospace)) {
+            withStyle(SpanStyle(color = TextMuted, fontSize = (11f * fontScale).sp, fontFamily = FontFamily.Monospace)) {
                 append("$timeStr ")
             }
             when (msg.kind) {
                 "event" -> {
-                    withStyle(SpanStyle(color = customColor ?: TextMuted, fontSize = 12.sp, fontStyle = FontStyle.Italic)) {
+                    withStyle(SpanStyle(color = customColor ?: TextMuted, fontSize = (12f * fontScale).sp, fontStyle = FontStyle.Italic)) {
                         append("* ${msg.nick} ${msg.text}")
                     }
                 }
@@ -2482,8 +2516,8 @@ private fun MessageRow(
         }
         Text(
             text = line,
-            fontSize = 14.sp,
-            lineHeight = 19.sp,
+            fontSize = (14f * fontScale).sp,
+            lineHeight = (19f * fontScale).sp,
             fontFamily = if (ForceMonospace) FontFamily.Monospace else FontFamily.Default
         )
     }
