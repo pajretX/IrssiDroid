@@ -432,13 +432,17 @@ sub handle_command {
             return if $name =~ /^irssi_bridge(\.pl)?$/;
             (my $mod = $name) =~ s/\.pl$//;
             Irssi::command("SCRIPT UNLOAD $mod");
-        } elsif ($action eq 'reload') {
-            Irssi::command("SCRIPT LOAD $name");
+        } elsif ($name =~ /^irssi_bridge(\.pl)?$/ && $action eq 'reload') {
+            # Reload self safely outside the socket callback and without calling old package subs
+            Irssi::timeout_add_once(50, sub {
+                Irssi::command("SCRIPT LOAD $name");
+            }, undef);
+            return;
         } else {
             Irssi::command("SCRIPT LOAD $name");
         }
         Irssi::timeout_add_once(300, sub {
-            handle_command({ cmd => 'list_scripts' });
+            eval { handle_command({ cmd => 'list_scripts' }) };
         }, undef);
         return;
     }
