@@ -469,7 +469,11 @@ private fun IrssiDroidApp(
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-    DialogMaxHeight = if (isLandscape) 240.dp else 460.dp
+    DialogMaxHeight = if (isLandscape) {
+        (configuration.screenHeightDp - 205).coerceIn(120, 260).dp
+    } else {
+        (configuration.screenHeightDp - 260).coerceIn(300, 520).dp
+    }
     val serverUrl by client.serverUrl.collectAsState()
     val token by client.token.collectAsState()
     val wsState by client.wsState.collectAsState()
@@ -3083,7 +3087,11 @@ private fun ScriptsDialog(
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-    DialogMaxHeight = if (isLandscape) 240.dp else 460.dp
+    DialogMaxHeight = if (isLandscape) {
+        (configuration.screenHeightDp - 205).coerceIn(120, 260).dp
+    } else {
+        (configuration.screenHeightDp - 260).coerceIn(300, 520).dp
+    }
 
     LaunchedEffect(tab) {
         if (tab == 1 && catalog.isEmpty()) {
