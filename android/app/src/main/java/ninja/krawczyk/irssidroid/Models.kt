@@ -12,7 +12,8 @@ data class ChannelInfo(
     val highlightCount: Int,
     val notifyMode: String = "default",
     val pinned: Boolean = false,
-    val ignored: Boolean = false
+    val ignored: Boolean = false,
+    val joined: Boolean = true
 ) {
     val key: String get() = "$network|$target"
 }
@@ -148,6 +149,53 @@ data class NickMark(
     val notifyPartQuit: Boolean = false,
     val notifyNick: Boolean = false
 )
+
+data class EventFilters(
+    val chatOnly: Boolean = false,
+    val showJoin: Boolean = true,
+    val showPart: Boolean = true,
+    val showQuit: Boolean = true,
+    val showNick: Boolean = true,
+    val showMode: Boolean = true,
+    val showTopic: Boolean = true,
+    val showKickBan: Boolean = true
+)
+
+data class DccOffer(
+    val network: String,
+    val nick: String,
+    val file: String,
+    val size: Long,
+    val ip: String = "",
+    val port: Int = 0,
+    val ts: Long = 0L
+)
+
+data class DccFile(
+    val name: String,
+    val size: Long,
+    val mtime: Long
+)
+
+data class HapticSettings(
+    val enabled: Boolean = true,
+    val onLongPress: Boolean = true,
+    val onSend: Boolean = true,
+    val onAction: Boolean = true,
+    val onSwitchChannel: Boolean = false,
+    val onHighlight: Boolean = true,
+    val onPmMessage: Boolean = true
+)
+
+enum class ChannelSortMode(val key: String) {
+    ACTIVITY("activity"),
+    ALPHA("alpha"),
+    CUSTOM("custom");
+
+    companion object {
+        fun fromKey(k: String?): ChannelSortMode = entries.find { it.key == k } ?: ACTIVITY
+    }
+}
 
 enum class AppThemeId(val key: String, val label: String) {
     DARK("dark", "Ciemny (Domyślny)"),

@@ -403,6 +403,30 @@ sub handle_command {
         return;
     }
 
+    if ($cmd eq 'dcc_accept') {
+        my $server = find_server($cmd_obj->{network} || '');
+        my $nick   = $cmd_obj->{nick} || '';
+        my $file   = $cmd_obj->{file} || '';
+        my $dest   = $cmd_obj->{dest_dir} || '/opt/irssi-bridge/dcc_tmp/received';
+        return unless $server && length $nick && length $file;
+        Irssi::command("SET dcc_download_path $dest") if length $dest;
+        my $enc_n = encode('UTF-8', $nick);
+        my $enc_f = encode('UTF-8', $file);
+        $server->command("DCC GET $enc_n $enc_f");
+        return;
+    }
+
+    if ($cmd eq 'dcc_reject') {
+        my $server = find_server($cmd_obj->{network} || '');
+        my $nick   = $cmd_obj->{nick} || '';
+        my $file   = $cmd_obj->{file} || '';
+        return unless $server && length $nick;
+        my $enc_n = encode('UTF-8', $nick);
+        my $enc_f = encode('UTF-8', $file);
+        $server->command(length($enc_f) ? "DCC CLOSE GET $enc_n $enc_f" : "DCC CLOSE GET $enc_n");
+        return;
+    }
+
     if ($cmd eq 'reload_autoop') {
         Irssi::command('autoop_load');
         return;
@@ -884,43 +908,93 @@ Irssi::signal_add_last('message own_private', sub {
     });
 });
 
-# Detect OTR state transitions printed by irssi-plugin-otr into the query window
+# Detect OTR state transitions AND forward local script/command output (e.g. /ppl, /n, /autoop_show)
 Irssi::signal_add_last('print text', sub {
     my ($dest, $text, $stripped) = @_;
-    return unless $dest && $stripped;
+    return unless $dest && defined $stripped;
+    my $clean = safe_utf8($stripped);
+    $clean =~ s/\r?\n$//;
+    return unless $clean =~ /\S/;
+
     my $srv = $dest->{server};
     my $tgt = $dest->{target};
+    if ((!$srv || !$tgt) && defined $dest->{window}) {
+        my $active = $dest->{window}->{active};
+        $srv ||= $active->{server} if $active;
+        $tgt ||= $active->{name} if $active;
+    }
+
+    if ($srv && $tgt && $clean =~ /OTR/i) {
+        my $key = lc($srv->{tag} . '|' . $tgt);
+        my $new_state;
+        if ($clean =~ /Gone secure|authenticated|trusted/i && $clean !~ /unverified|not been authenticated/i) {
+            $new_state = 'encrypted';
+        } elsif ($clean =~ /Gone unverified|unverified|OTR session started/i) {
+            $new_state = 'unverified';
+        } elsif ($clean =~ /Gone insecure|Ended OTR|closed|finished/i) {
+            $new_state = 'off';
+        }
+
+        if (defined $new_state) {
+            $otr_state{$key} = $new_state;
+            send_event({
+                type    => 'otr_status',
+                network => safe_utf8($srv->{tag}),
+                target  => safe_utf8($tgt),
+                state   => $new_state,
+            });
+        }
+        if ($clean =~ /fingerprint|context|auth/i) {
+            send_event({
+                type    => 'otr_info',
+                network => safe_utf8($srv->{tag}),
+                target  => safe_utf8($tgt),
+                text    => $clean,
+            });
+        }
+        return;
+    }
+
+    # Forward local command/script output (e.g. /ppl, /n, /names, /autoop_show)
+    my $lvl = $dest->{level} || 0;
+    my $want_mask = (
+        Irssi::MSGLEVEL_CLIENTCRAP()
+        | Irssi::MSGLEVEL_CLIENTNOTICE()
+        | Irssi::MSGLEVEL_CLIENTERROR()
+        | Irssi::MSGLEVEL_CRAP()
+    );
+    my $skip_mask = (
+        Irssi::MSGLEVEL_PUBLIC()
+        | Irssi::MSGLEVEL_MSGS()
+        | Irssi::MSGLEVEL_NOTICES()
+        | Irssi::MSGLEVEL_JOINS()
+        | Irssi::MSGLEVEL_PARTS()
+        | Irssi::MSGLEVEL_QUITS()
+        | Irssi::MSGLEVEL_NICKS()
+        | Irssi::MSGLEVEL_MODES()
+        | Irssi::MSGLEVEL_KICKS()
+        | Irssi::MSGLEVEL_TOPICS()
+        | Irssi::MSGLEVEL_ACTIONS()
+    );
+    return unless ($lvl & $want_mask) && !($lvl & $skip_mask);
+    # Avoid duplicating irssi_bridge status chatter or join-sync banners we already emit
+    return if $clean =~ /\[irssi_bridge\]/i;
+    return if $clean =~ /^Irssi:\s+Join to\s+/i;
+    return if $clean =~ /^Irssi:\s+\S+:\s+Total of\s+\d+\s+nicks/i;
+
     return unless $srv && $tgt;
-    my $clean = safe_utf8($stripped);
-    return unless $clean =~ /OTR/i;
-
-    my $key = lc($srv->{tag} . '|' . $tgt);
-    my $new_state;
-    if ($clean =~ /Gone secure|authenticated|trusted/i && $clean !~ /unverified|not been authenticated/i) {
-        $new_state = 'encrypted';
-    } elsif ($clean =~ /Gone unverified|unverified|OTR session started/i) {
-        $new_state = 'unverified';
-    } elsif ($clean =~ /Gone insecure|Ended OTR|closed|finished/i) {
-        $new_state = 'off';
-    }
-
-    if (defined $new_state) {
-        $otr_state{$key} = $new_state;
-        send_event({
-            type    => 'otr_status',
-            network => safe_utf8($srv->{tag}),
-            target  => safe_utf8($tgt),
-            state   => $new_state,
-        });
-    }
-    if ($clean =~ /fingerprint|context|auth/i) {
-        send_event({
-            type    => 'otr_info',
-            network => safe_utf8($srv->{tag}),
-            target  => safe_utf8($tgt),
-            text    => $clean,
-        });
-    }
+    my $is_pm = (substr($tgt, 0, 1) =~ /[#&+!]/) ? 0 : 1;
+    send_event({
+        type         => 'message',
+        network      => safe_utf8($srv->{tag}),
+        target       => safe_utf8($tgt),
+        nick         => '*',
+        text         => $clean,
+        kind         => 'event',
+        is_pm        => $is_pm ? JSON::PP::true : JSON::PP::false,
+        is_highlight => JSON::PP::false,
+        ts           => now_ms(),
+    });
 });
 
 Irssi::signal_add_last('message irc action', sub {
@@ -1197,6 +1271,59 @@ Irssi::signal_add_last('query destroyed', sub {
 
 Irssi::signal_add_last('channel destroyed', sub {
     send_event(build_sync_payload());
+});
+
+Irssi::signal_add_last('dcc request', sub {
+    my ($dcc, $sendaddr) = @_;
+    return unless $dcc && ($dcc->{type} || '') eq 'GET';
+    my $srv = $dcc->{server};
+    my $tag = $srv ? safe_utf8($srv->{tag}) : '';
+    send_event({
+        type    => 'dcc_offer',
+        network => $tag,
+        nick    => safe_utf8($dcc->{nick} || ''),
+        file    => safe_utf8($dcc->{arg} || ''),
+        size    => ($dcc->{size} || 0) + 0,
+        ip      => safe_utf8($dcc->{addr} || $sendaddr || ''),
+        port    => ($dcc->{port} || 0) + 0,
+        ts      => now_ms(),
+    });
+});
+
+Irssi::signal_add_last('dcc created', sub {
+    my ($dcc) = @_;
+    return unless $dcc && ($dcc->{type} || '') eq 'GET';
+    my $srv = $dcc->{server};
+    send_event({
+        type    => 'dcc_status',
+        status  => 'started',
+        network => $srv ? safe_utf8($srv->{tag}) : '',
+        nick    => safe_utf8($dcc->{nick} || ''),
+        file    => safe_utf8($dcc->{arg} || ''),
+        size    => ($dcc->{size} || 0) + 0,
+        transfd => ($dcc->{transfd} || 0) + 0,
+        ts      => now_ms(),
+    });
+});
+
+Irssi::signal_add_last('dcc closed', sub {
+    my ($dcc) = @_;
+    return unless $dcc && ($dcc->{type} || '') eq 'GET';
+    my $srv = $dcc->{server};
+    my $size = ($dcc->{size} || 0) + 0;
+    my $tx   = ($dcc->{transfd} || 0) + 0;
+    my $status = ($size > 0 && $tx >= $size) ? 'done' : 'closed';
+    send_event({
+        type       => 'dcc_status',
+        status     => $status,
+        network    => $srv ? safe_utf8($srv->{tag}) : '',
+        nick       => safe_utf8($dcc->{nick} || ''),
+        file       => safe_utf8($dcc->{arg} || ''),
+        saved_path => safe_utf8($dcc->{file} || ''),
+        size       => $size,
+        transfd    => $tx,
+        ts         => now_ms(),
+    });
 });
 
 Irssi::command_bind('bridge_status', sub {

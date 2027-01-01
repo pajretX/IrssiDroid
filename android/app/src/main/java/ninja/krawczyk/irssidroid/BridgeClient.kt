@@ -107,15 +107,396 @@ class BridgeClient(private val context: Context) {
     )
     val themeId: StateFlow<AppThemeId> = _themeId.asStateFlow()
 
+    private val _appLang = MutableStateFlow(
+        AppLang.fromKey(prefs.getString("app_lang", AppLang.SYSTEM.key))
+    )
+    val appLang: StateFlow<AppLang> = _appLang.asStateFlow()
+
+    fun setAppLang(lang: AppLang) {
+        _appLang.value = lang
+        prefs.edit().putString("app_lang", lang.key).apply()
+    }
+
+    private val _channelSortMode = MutableStateFlow(
+        ChannelSortMode.fromKey(prefs.getString("channel_sort_mode", ChannelSortMode.ACTIVITY.key))
+    )
+    val channelSortMode: StateFlow<ChannelSortMode> = _channelSortMode.asStateFlow()
+
+    private val _channelCustomOrder = MutableStateFlow(loadCustomOrder())
+    val channelCustomOrder: StateFlow<List<String>> = _channelCustomOrder.asStateFlow()
+
+    private fun loadCustomOrder(): List<String> {
+        val raw = prefs.getString("channel_custom_order", null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i)
+                    if (v.isNotBlank()) add(v)
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun setChannelSortMode(mode: ChannelSortMode) {
+        _channelSortMode.value = mode
+        prefs.edit().putString("channel_sort_mode", mode.key).apply()
+    }
+
+    fun moveChannelInGroup(ch: ChannelInfo, delta: Int, group: List<ChannelInfo>) {
+        if (group.size < 2) return
+        val groupKeys = group.map { it.key.lowercase() }.toMutableList()
+        val idx = groupKeys.indexOf(ch.key.lowercase())
+        if (idx < 0) return
+        val targetIdx = idx + delta
+        if (targetIdx !in groupKeys.indices) return
+        val tmp = groupKeys[idx]
+        groupKeys[idx] = groupKeys[targetIdx]
+        groupKeys[targetIdx] = tmp
+
+        val existingRest = _channelCustomOrder.value
+            .map { it.lowercase() }
+            .filter { it !in groupKeys }
+        val merged = groupKeys + existingRest
+        _channelCustomOrder.value = merged
+        _channelSortMode.value = ChannelSortMode.CUSTOM
+        val arr = JSONArray()
+        merged.forEach { arr.put(it) }
+        prefs.edit()
+            .putString("channel_custom_order", arr.toString())
+            .putString("channel_sort_mode", ChannelSortMode.CUSTOM.key)
+            .apply()
+    }
+
     private val _fontScale = MutableStateFlow(
         prefs.getFloat("font_scale", 1.0f).coerceIn(0.7f, 2.0f)
     )
     val fontScale: StateFlow<Float> = _fontScale.asStateFlow()
 
+    private val _globalFilters = MutableStateFlow(loadGlobalFilters())
+    val globalFilters: StateFlow<EventFilters> = _globalFilters.asStateFlow()
+
+    private val _channelFilters = MutableStateFlow(loadChannelFilters())
+    val channelFilters: StateFlow<Map<String, EventFilters>> = _channelFilters.asStateFlow()
+
+    private val _globalPreviewsEnabled = MutableStateFlow(
+        prefs.getBoolean("global_previews_enabled", true)
+    )
+    val globalPreviewsEnabled: StateFlow<Boolean> = _globalPreviewsEnabled.asStateFlow()
+
+    private val _channelPreviewsOverride = MutableStateFlow(loadChannelPreviewsOverride())
+    val channelPreviewsOverride: StateFlow<Map<String, Boolean>> = _channelPreviewsOverride.asStateFlow()
+
+    private val _dccOffers = MutableStateFlow<List<DccOffer>>(emptyList())
+    val dccOffers: StateFlow<List<DccOffer>> = _dccOffers.asStateFlow()
+
+    private val _dccFiles = MutableStateFlow<List<DccFile>>(emptyList())
+    val dccFiles: StateFlow<List<DccFile>> = _dccFiles.asStateFlow()
+
+    private val _hapticSettings = MutableStateFlow(loadHapticSettings())
+    val hapticSettings: StateFlow<HapticSettings> = _hapticSettings.asStateFlow()
+
+    private val _pmHapticOverride = MutableStateFlow(loadPmHapticOverride())
+    val pmHapticOverride: StateFlow<Map<String, Boolean>> = _pmHapticOverride.asStateFlow()
+
+    private val _incomingAlert = MutableStateFlow<Pair<Long, ChatMessage>?>(null)
+    val incomingAlert: StateFlow<Pair<Long, ChatMessage>?> = _incomingAlert.asStateFlow()
+    private var incomingAlertSeq = 0L
+
+    private fun loadHapticSettings(): HapticSettings {
+        val raw = prefs.getString("haptic_settings", null) ?: return HapticSettings()
+        return try {
+            val o = JSONObject(raw)
+            HapticSettings(
+                enabled = o.optBoolean("enabled", true),
+                onLongPress = o.optBoolean("on_long_press", true),
+                onSend = o.optBoolean("on_send", true),
+                onAction = o.optBoolean("on_action", true),
+                onSwitchChannel = o.optBoolean("on_switch_channel", false),
+                onHighlight = o.optBoolean("on_highlight", true),
+                onPmMessage = o.optBoolean("on_pm_message", true)
+            )
+        } catch (_: Exception) {
+            HapticSettings()
+        }
+    }
+
+    private fun loadPmHapticOverride(): Map<String, Boolean> {
+        val raw = prefs.getString("pm_haptic_override", null) ?: return emptyMap()
+        return try {
+            val o = JSONObject(raw)
+            buildMap {
+                o.keys().forEach { k -> put(k.lowercase(), o.optBoolean(k, true)) }
+            }
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun setPmHapticOverride(channelKey: String, enabled: Boolean?) {
+        val lk = channelKey.lowercase()
+        val next = _pmHapticOverride.value.toMutableMap()
+        if (enabled == null) next.remove(lk) else next[lk] = enabled
+        _pmHapticOverride.value = next
+        val o = JSONObject()
+        next.forEach { (k, v) -> o.put(k, v) }
+        prefs.edit().putString("pm_haptic_override", o.toString()).apply()
+    }
+
+    fun setHapticSettings(s: HapticSettings) {
+        _hapticSettings.value = s
+        val o = JSONObject()
+            .put("enabled", s.enabled)
+            .put("on_long_press", s.onLongPress)
+            .put("on_send", s.onSend)
+            .put("on_action", s.onAction)
+            .put("on_switch_channel", s.onSwitchChannel)
+            .put("on_highlight", s.onHighlight)
+            .put("on_pm_message", s.onPmMessage)
+        prefs.edit().putString("haptic_settings", o.toString()).apply()
+    }
+
+    private fun loadChannelPreviewsOverride(): Map<String, Boolean> {
+        val raw = prefs.getString("channel_previews_override", null) ?: return emptyMap()
+        return try {
+            val obj = JSONObject(raw)
+            buildMap {
+                obj.keys().forEach { k -> put(k.lowercase(), obj.optBoolean(k, true)) }
+            }
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun setGlobalPreviewsEnabled(enabled: Boolean) {
+        _globalPreviewsEnabled.value = enabled
+        prefs.edit().putBoolean("global_previews_enabled", enabled).apply()
+    }
+
+    fun setChannelPreviewsOverride(channelKey: String, enabled: Boolean?) {
+        val lk = channelKey.lowercase()
+        val next = _channelPreviewsOverride.value.toMutableMap()
+        if (enabled == null) next.remove(lk) else next[lk] = enabled
+        _channelPreviewsOverride.value = next
+        val obj = JSONObject()
+        next.forEach { (k, v) -> obj.put(k, v) }
+        prefs.edit().putString("channel_previews_override", obj.toString()).apply()
+    }
+
+    fun isPreviewsEnabledFor(channel: ChannelInfo?): Boolean {
+        if (channel == null) return _globalPreviewsEnabled.value
+        return _channelPreviewsOverride.value[channel.key.lowercase()] ?: _globalPreviewsEnabled.value
+    }
+
+    fun previewUrlFor(rawUrl: String): String {
+        val base = _serverUrl.value.trimEnd('/')
+        return "$base/api/preview?url=" +
+            URLEncoder.encode(rawUrl, "UTF-8") +
+            "&token=" + URLEncoder.encode(_token.value, "UTF-8")
+    }
+
+    fun dccDownloadUrl(fileName: String): String {
+        val base = _serverUrl.value.trimEnd('/')
+        return "$base/api/dcc/download?file=" +
+            URLEncoder.encode(fileName, "UTF-8") +
+            "&token=" + URLEncoder.encode(_token.value, "UTF-8")
+    }
+
+    fun fetchDccFiles() {
+        scope.launch {
+            try {
+                val base = _serverUrl.value.trimEnd('/')
+                val req = Request.Builder()
+                    .url("$base/api/dcc/files")
+                    .header("Authorization", "Bearer ${_token.value}")
+                    .get()
+                    .build()
+                http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@launch
+                    val obj = JSONObject(resp.body?.string() ?: return@launch)
+                    _dccOffers.value = parseDccOffers(obj.optJSONArray("offers"))
+                    _dccFiles.value = parseDccFiles(obj.optJSONArray("files"))
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun acceptDccOffer(offer: DccOffer) {
+        scope.launch {
+            try {
+                val base = _serverUrl.value.trimEnd('/')
+                val body = JSONObject()
+                    .put("network", offer.network)
+                    .put("nick", offer.nick)
+                    .put("file", offer.file)
+                    .toString()
+                    .toRequestBody(jsonMedia)
+                val req = Request.Builder()
+                    .url("$base/api/dcc/accept")
+                    .header("Authorization", "Bearer ${_token.value}")
+                    .post(body)
+                    .build()
+                http.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val obj = JSONObject(resp.body?.string() ?: "{}")
+                        if (obj.has("offers")) _dccOffers.value = parseDccOffers(obj.optJSONArray("offers"))
+                        _toastMessage.value = "Pobieranie DCC: ${offer.file}"
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun rejectDccOffer(offer: DccOffer) {
+        scope.launch {
+            try {
+                val base = _serverUrl.value.trimEnd('/')
+                val body = JSONObject()
+                    .put("network", offer.network)
+                    .put("nick", offer.nick)
+                    .put("file", offer.file)
+                    .toString()
+                    .toRequestBody(jsonMedia)
+                val req = Request.Builder()
+                    .url("$base/api/dcc/reject")
+                    .header("Authorization", "Bearer ${_token.value}")
+                    .post(body)
+                    .build()
+                http.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val obj = JSONObject(resp.body?.string() ?: "{}")
+                        if (obj.has("offers")) _dccOffers.value = parseDccOffers(obj.optJSONArray("offers"))
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun deleteDccFile(fileName: String) {
+        scope.launch {
+            try {
+                val base = _serverUrl.value.trimEnd('/')
+                val req = Request.Builder()
+                    .url("$base/api/dcc/file?file=" + URLEncoder.encode(fileName, "UTF-8"))
+                    .header("Authorization", "Bearer ${_token.value}")
+                    .delete()
+                    .build()
+                http.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val obj = JSONObject(resp.body?.string() ?: "{}")
+                        _dccFiles.value = parseDccFiles(obj.optJSONArray("files"))
+                        _toastMessage.value = "Usunięto plik: $fileName"
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun parseDccOffers(arr: JSONArray?): List<DccOffer> {
+        if (arr == null) return emptyList()
+        val list = mutableListOf<DccOffer>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            list.add(
+                DccOffer(
+                    network = o.optString("network"),
+                    nick = o.optString("nick"),
+                    file = o.optString("file"),
+                    size = o.optLong("size", 0L),
+                    ip = o.optString("ip"),
+                    port = o.optInt("port", 0),
+                    ts = o.optLong("ts", 0L)
+                )
+            )
+        }
+        return list
+    }
+
+    private fun parseDccFiles(arr: JSONArray?): List<DccFile> {
+        if (arr == null) return emptyList()
+        val list = mutableListOf<DccFile>()
+        for (i in 0 until arr.length()) {
+            val f = arr.optJSONObject(i) ?: continue
+            list.add(
+                DccFile(
+                    name = f.optString("name"),
+                    size = f.optLong("size", 0L),
+                    mtime = f.optLong("mtime", 0L)
+                )
+            )
+        }
+        return list
+    }
+
     fun setFontScale(scale: Float) {
         val clamped = scale.coerceIn(0.7f, 2.0f)
         _fontScale.value = clamped
         prefs.edit().putFloat("font_scale", clamped).apply()
+    }
+
+    fun setGlobalFilters(filters: EventFilters) {
+        _globalFilters.value = filters
+        prefs.edit().putString("global_filters", filterToJson(filters).toString()).apply()
+    }
+
+    fun setChannelFilters(channelKey: String, filters: EventFilters) {
+        val k = channelKey.lowercase()
+        val updated = _channelFilters.value + (k to filters)
+        _channelFilters.value = updated
+        saveChannelFiltersMap(updated)
+    }
+
+    fun clearChannelFilters(channelKey: String) {
+        val k = channelKey.lowercase()
+        val updated = _channelFilters.value - k
+        _channelFilters.value = updated
+        saveChannelFiltersMap(updated)
+    }
+
+    private fun filterToJson(f: EventFilters): JSONObject = JSONObject()
+        .put("chat_only", f.chatOnly)
+        .put("show_join", f.showJoin)
+        .put("show_part", f.showPart)
+        .put("show_quit", f.showQuit)
+        .put("show_nick", f.showNick)
+        .put("show_mode", f.showMode)
+        .put("show_topic", f.showTopic)
+        .put("show_kick_ban", f.showKickBan)
+
+    private fun jsonToFilter(o: JSONObject): EventFilters = EventFilters(
+        chatOnly = o.optBoolean("chat_only", false),
+        showJoin = o.optBoolean("show_join", true),
+        showPart = o.optBoolean("show_part", true),
+        showQuit = o.optBoolean("show_quit", true),
+        showNick = o.optBoolean("show_nick", true),
+        showMode = o.optBoolean("show_mode", true),
+        showTopic = o.optBoolean("show_topic", true),
+        showKickBan = o.optBoolean("show_kick_ban", true)
+    )
+
+    private fun loadGlobalFilters(): EventFilters {
+        val raw = prefs.getString("global_filters", null) ?: return EventFilters()
+        return runCatching { jsonToFilter(JSONObject(raw)) }.getOrDefault(EventFilters())
+    }
+
+    private fun loadChannelFilters(): Map<String, EventFilters> {
+        val raw = prefs.getString("channel_filters", null) ?: return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            val map = mutableMapOf<String, EventFilters>()
+            obj.keys().forEach { key ->
+                map[key] = jsonToFilter(obj.getJSONObject(key))
+            }
+            map
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun saveChannelFiltersMap(map: Map<String, EventFilters>) {
+        val obj = JSONObject()
+        map.forEach { (k, v) -> obj.put(k, filterToJson(v)) }
+        prefs.edit().putString("channel_filters", obj.toString()).apply()
     }
 
     private val _autoopEntries = MutableStateFlow<List<AutoopEntry>>(emptyList())
@@ -523,6 +904,9 @@ class BridgeClient(private val context: Context) {
                 reconnectAttempt = 0
                 _wsState.value = ConnectionState.CONNECTED
                 _lastError.value = null
+                fetchScripts()
+                fetchMarks()
+                fetchDccFiles()
                 val active = _activeChannel.value
                 if (active != null) {
                     sendWsJson(
@@ -535,7 +919,6 @@ class BridgeClient(private val context: Context) {
                     if (!active.isPm) {
                         requestNames(active)
                     }
-                    fetchMarks()
                 }
             }
 
@@ -655,12 +1038,20 @@ class BridgeClient(private val context: Context) {
                     val m = obj.optJSONObject("message") ?: return
                     val msg = parseMessage(m)
                     val key = "${msg.network}|${msg.target}"
+                    var isNew = false
                     _messages.update { map ->
                         val existing = map[key].orEmpty()
                         if (existing.any { it.id == msg.id }) {
                             map
                         } else {
+                            isNew = true
                             map + (key to (existing + msg))
+                        }
+                    }
+                    if (isNew && msg.kind != "own" && msg.kind != "own_action" && msg.kind != "event") {
+                        if (msg.isPm || msg.isHighlight) {
+                            incomingAlertSeq += 1L
+                            _incomingAlert.value = incomingAlertSeq to msg
                         }
                     }
                 }
@@ -776,6 +1167,26 @@ class BridgeClient(private val context: Context) {
 
                 "marks_update" -> {
                     _nickMarks.value = parseNickMarks(obj.optJSONArray("marks"))
+                }
+
+                "dcc_offer" -> {
+                    if (obj.has("offers")) {
+                        _dccOffers.value = parseDccOffers(obj.optJSONArray("offers"))
+                    }
+                    obj.optJSONObject("offer")?.let { o ->
+                        _toastMessage.value = "Oferta DCC od ${o.optString("nick")}: ${o.optString("file")}"
+                    }
+                }
+
+                "dcc_status" -> {
+                    if (obj.has("offers")) {
+                        _dccOffers.value = parseDccOffers(obj.optJSONArray("offers"))
+                    }
+                    val st = obj.optString("status")
+                    if (st == "done") {
+                        _toastMessage.value = "Odebrano plik DCC: ${obj.optString("file")}"
+                        fetchDccFiles()
+                    }
                 }
             }
         } catch (_: Exception) {
@@ -1532,7 +1943,8 @@ class BridgeClient(private val context: Context) {
                     highlightCount = c.optInt("highlight_count"),
                     notifyMode = c.optString("notify_mode", "default"),
                     pinned = c.optBoolean("pinned", false),
-                    ignored = c.optBoolean("ignored", false)
+                    ignored = c.optBoolean("ignored", false),
+                    joined = c.optBoolean("joined", true)
                 )
             )
         }

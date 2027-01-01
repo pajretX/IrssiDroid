@@ -2,16 +2,27 @@ package ninja.krawczyk.irssidroid
 
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
+import android.util.LruCache
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -45,12 +56,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -71,8 +86,13 @@ import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -229,9 +249,10 @@ private var ForceMonospace = false
 private var DialogMaxHeight = 460.dp
 
 private fun applyPalette(p: AppPalette) {
+    val tintAmount = if (p.isDark) 0.11f else 0.05f
     BgDark = p.bg
-    SurfaceDark = p.surface
-    SurfaceElevated = p.elevated
+    SurfaceDark = lerp(p.surface, p.accent, tintAmount)
+    SurfaceElevated = lerp(p.elevated, p.accent, tintAmount * 1.15f)
     AccentBlue = p.accent
     AccentGreen = p.green
     AccentRed = p.red
@@ -352,6 +373,22 @@ private fun roleColor(n: NickItem): Color = when {
     else -> NickRegular
 }
 
+private fun shouldShowMessage(msg: ChatMessage, f: EventFilters): Boolean {
+    if (msg.kind != "event") return true
+    if (f.chatOnly) return false
+    val t = msg.text.lowercase()
+    return when {
+        "dołączył" in t || "has joined" in t -> f.showJoin
+        "opuścił" in t || "has left" in t -> f.showPart
+        "rozłączył" in t || "has quit" in t -> f.showQuit
+        "zmienił(a) nick" in t || "is now known as" in t -> f.showNick
+        "wyrzucony" in t || "was kicked" in t || "+b " in t || "-b " in t -> f.showKickBan
+        "nadał(a)" in t || "odebrał(a)" in t || "ustawił(a) tryb" in t || "mode/" in t -> f.showMode
+        "zmienił(a) temat" in t || "changed the topic" in t -> f.showTopic
+        else -> true
+    }
+}
+
 private fun nickColor(nick: String): Color =
     NickPalette[abs(nick.lowercase().hashCode()) % NickPalette.size]
 
@@ -396,6 +433,9 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val themeId by client.themeId.collectAsState()
+            val appLang by client.appLang.collectAsState()
+            val resolvedLang = remember(appLang) { resolveAppLang(appLang) }
+            val appStrings = if (resolvedLang == AppLang.EN) EnglishStrings else PolishStrings
             val palette = remember(themeId) { paletteFor(themeId) }
             applyPalette(palette)
             ForceMonospace = (themeId == AppThemeId.TERMINAL || themeId == AppThemeId.AMBER)
@@ -420,6 +460,7 @@ class MainActivity : ComponentActivity() {
                     onSurfaceVariant = palette.textMuted
                 )
             }
+            CompositionLocalProvider(LocalStrings provides appStrings) {
             MaterialTheme(colorScheme = scheme) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
@@ -433,6 +474,7 @@ class MainActivity : ComponentActivity() {
                         }
                     )
                 }
+            }
             }
         }
     }
@@ -491,7 +533,13 @@ private fun IrssiDroidApp(
     val notifySettings by client.notifySettings.collectAsState()
     val notifyStatus by client.notifyStatus.collectAsState()
     val themeId by client.themeId.collectAsState()
+    val appLang by client.appLang.collectAsState()
+    val channelSortMode by client.channelSortMode.collectAsState()
+    val channelCustomOrder by client.channelCustomOrder.collectAsState()
+    val S = LocalStrings.current
     val fontScale by client.fontScale.collectAsState()
+    val globalFilters by client.globalFilters.collectAsState()
+    val channelFilters by client.channelFilters.collectAsState()
     val autoopEntries by client.autoopEntries.collectAsState()
     val scripts by client.scripts.collectAsState()
     val catalogScripts by client.catalogScripts.collectAsState()
@@ -504,6 +552,47 @@ private fun IrssiDroidApp(
     val nickMarks by client.nickMarks.collectAsState()
     val otrStates by client.otrStates.collectAsState()
     val otrInfoText by client.otrInfoText.collectAsState()
+    val globalPreviewsEnabled by client.globalPreviewsEnabled.collectAsState()
+    val channelPreviewsOverride by client.channelPreviewsOverride.collectAsState()
+    val dccOffers by client.dccOffers.collectAsState()
+    val dccFiles by client.dccFiles.collectAsState()
+    val hapticSettings by client.hapticSettings.collectAsState()
+    val pmHapticOverride by client.pmHapticOverride.collectAsState()
+    val incomingAlert by client.incomingAlert.collectAsState()
+    val haptics = LocalHapticFeedback.current
+    LaunchedEffect(incomingAlert?.first) {
+        val alertMsg = incomingAlert?.second ?: return@LaunchedEffect
+        if (!hapticSettings.enabled) return@LaunchedEffect
+        val key = "${alertMsg.network}|${alertMsg.target}".lowercase()
+        val shouldBuzz = if (alertMsg.isPm) {
+            pmHapticOverride[key] ?: hapticSettings.onPmMessage
+        } else {
+            alertMsg.isHighlight && hapticSettings.onHighlight
+        }
+        if (shouldBuzz) {
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        }
+    }
+    fun buzzLongPress() {
+        if (hapticSettings.enabled && hapticSettings.onLongPress) {
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        }
+    }
+    fun buzzSend() {
+        if (hapticSettings.enabled && hapticSettings.onSend) {
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+    }
+    fun buzzAction() {
+        if (hapticSettings.enabled && hapticSettings.onAction) {
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+    }
+    fun buzzSwitch() {
+        if (hapticSettings.enabled && hapticSettings.onSwitchChannel) {
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+    }
 
     var showSettings by remember { mutableStateOf(!client.hasCredentials()) }
     var showAppMenu by remember { mutableStateOf(false) }
@@ -517,7 +606,16 @@ private fun IrssiDroidApp(
     var prefillAutoop by remember { mutableStateOf<Pair<String, String>?>(null) }
     var showScriptsDialog by remember { mutableStateOf(false) }
     var showLogsDialog by remember { mutableStateOf(false) }
+    var showDccDialog by remember { mutableStateOf(false) }
+    var showAboutDialog by remember { mutableStateOf(false) }
+    var showHapticsDialog by remember { mutableStateOf(false) }
+    var showLanguageDialog by remember { mutableStateOf(false) }
+    var showSortDialog by remember { mutableStateOf(false) }
+    var showMentionsDialog by remember { mutableStateOf(false) }
     var showMarksListDialog by remember { mutableStateOf(false) }
+    val readMentionIds = remember { mutableStateMapOf<String, Set<Long>>() }
+    var showFiltersDialog by remember { mutableStateOf(false) }
+    var filterDialogChannel by remember { mutableStateOf<ChannelInfo?>(null) }
     var showThemeDialog by remember { mutableStateOf(false) }
     var showOtrDialog by remember { mutableStateOf(false) }
     var showCloseDialog by remember { mutableStateOf<ChannelInfo?>(null) }
@@ -571,18 +669,94 @@ private fun IrssiDroidApp(
         return
     }
 
-    val currentMessages = activeChannel?.let { allMessages[it.key].orEmpty() }.orEmpty()
+    val sortedChannels = remember(channels, channelSortMode, channelCustomOrder) {
+        sortChannelsList(channels, channelSortMode, channelCustomOrder)
+    }
+    val rawMessages = activeChannel?.let { allMessages[it.key].orEmpty() }.orEmpty()
+    val activeEffectiveFilters = activeChannel?.let {
+        channelFilters[it.key.lowercase()] ?: globalFilters
+    } ?: globalFilters
+    val currentMessages = remember(rawMessages, activeEffectiveFilters) {
+        rawMessages.filter { shouldShowMessage(it, activeEffectiveFilters) }
+    }
+    val activeReadMentions = activeChannel?.key?.let { readMentionIds[it] }.orEmpty()
+    val unreadMentions = remember(currentMessages, activeReadMentions, activeChannel?.isPm) {
+        if (activeChannel?.isPm == true) emptyList()
+        else currentMessages.filter {
+            it.isHighlight && it.kind != "own" && it.kind != "own_action" && it.kind != "event" && !activeReadMentions.contains(it.id)
+        }
+    }
     val listState = rememberLazyListState()
+    var olderBoundaryId by remember(activeChannel?.key) { mutableStateOf<Long?>(null) }
+    var pendingOlderRestore by remember(activeChannel?.key) { mutableStateOf<Triple<Long, Int, Int>?>(null) }
+    var prevChannelKey by remember { mutableStateOf<String?>(null) }
+    var prevLastId by remember(activeChannel?.key) { mutableStateOf<Long?>(null) }
+    var unseenWhileScrolledUp by remember(activeChannel?.key) { mutableStateOf(0) }
 
-    LaunchedEffect(currentMessages.size, activeChannel?.key) {
-        if (currentMessages.isNotEmpty()) {
-            listState.animateScrollToItem(currentMessages.size - 1)
+    val isAtBottom by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val total = info.totalItemsCount
+            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
+            total == 0 || lastVisible >= total - 3
+        }
+    }
+
+    LaunchedEffect(isAtBottom) {
+        if (isAtBottom) unseenWhileScrolledUp = 0
+    }
+
+    LaunchedEffect(activeChannel?.key, currentMessages.firstOrNull()?.id, currentMessages.lastOrNull()?.id, currentMessages.size) {
+        val curKey = activeChannel?.key
+        val curLastId = currentMessages.lastOrNull()?.id
+        val restore = pendingOlderRestore
+
+        if (curKey != prevChannelKey) {
+            prevChannelKey = curKey
+            prevLastId = curLastId
+            unseenWhileScrolledUp = 0
+            if (currentMessages.isNotEmpty()) {
+                listState.scrollToItem(currentMessages.size)
+            }
+            return@LaunchedEffect
+        }
+
+        if (restore != null && currentMessages.isNotEmpty()) {
+            val (prevOldestId, prevIdx, prevOffset) = restore
+            val newOldestPos = currentMessages.indexOfFirst { it.id == prevOldestId }
+            if (newOldestPos > 0) {
+                val targetIndex = (newOldestPos + 1 + (prevIdx - 1).coerceAtLeast(0))
+                    .coerceIn(0, currentMessages.size)
+                listState.scrollToItem(targetIndex, prevOffset)
+                pendingOlderRestore = null
+                prevLastId = curLastId
+                return@LaunchedEffect
+            }
+        }
+
+        if (prevLastId == null && curLastId != null && currentMessages.isNotEmpty()) {
+            prevLastId = curLastId
+            listState.scrollToItem(currentMessages.size)
+            return@LaunchedEffect
+        }
+
+        if (curLastId != null && curLastId != prevLastId) {
+            val lastMsg = currentMessages.last()
+            val isOwn = lastMsg.kind == "own" || lastMsg.kind == "own_action"
+            prevLastId = curLastId
+            if (isAtBottom || isOwn) {
+                listState.animateScrollToItem(currentMessages.size)
+                unseenWhileScrolledUp = 0
+            } else {
+                unseenWhileScrolledUp += 1
+            }
         }
     }
 
     fun handleSendInput() {
         val trimmed = inputField.text.trim()
         if (trimmed.isEmpty()) return
+        buzzSend()
         val ch = activeChannel
         val dccMatch = Regex("""^/dcc\s+send(?:\s+(\S+))?$""", RegexOption.IGNORE_CASE).find(trimmed)
         if (dccMatch != null && ch != null) {
@@ -904,11 +1078,24 @@ private fun IrssiDroidApp(
                         // Dynamic /command suggestions above input
                         val ch = activeChannel
                         val curText = inputField.text
-                        val cmdSuggestions = remember(curText, ch?.isPm) {
+                        val cmdSuggestions = remember(curText, ch?.isPm, scripts) {
                             if (ch != null && curText.startsWith("/") && !curText.contains(" ")) {
-                                val pool = if (ch.isPm) PmCommands else ChannelCommands
+                                val basePool = if (ch.isPm) PmCommands else ChannelCommands
+                                val seen = basePool.map { it.first.lowercase() }.toMutableSet()
+                                val scriptPool = buildList {
+                                    scripts.filter { it.loaded }.forEach { s ->
+                                        s.commands.forEach { rawCmd ->
+                                            val cmd = if (rawCmd.startsWith("/")) rawCmd else "/$rawCmd"
+                                            val key = cmd.lowercase()
+                                            if (seen.add(key)) {
+                                                add(cmd to "skrypt: ${s.name}")
+                                            }
+                                        }
+                                    }
+                                }.sortedBy { it.first.lowercase() }
+                                val pool = basePool + scriptPool
                                 val q = curText.lowercase()
-                                pool.filter { it.first.startsWith(q) }
+                                pool.filter { it.first.lowercase().startsWith(q) }
                             } else {
                                 emptyList()
                             }
@@ -1054,12 +1241,108 @@ private fun IrssiDroidApp(
                 }
             }
         ) { padding ->
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding)
                     .background(BgDark)
-                    .pointerInput(Unit) {
+            ) {
+                val curCh = activeChannel
+                AnimatedVisibility(
+                    visible = curCh != null && !curCh.isPm && !curCh.joined && irssiConnected,
+                    enter = fadeIn(tween(150)) + slideInVertically(tween(150)) { -it / 2 },
+                    exit = fadeOut(tween(120)) + slideOutVertically(tween(120)) { -it / 2 }
+                ) {
+                    if (curCh != null) {
+                        Column {
+                            Surface(
+                                color = HighlightBar.copy(alpha = 0.16f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = S.notOnChannel(curCh.target),
+                                        color = HighlightBar,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TextButton(
+                                        onClick = {
+                                            buzzAction()
+                                            client.joinChannel(curCh.network, curCh.target)
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(S.join, color = AccentGreen, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                            HorizontalDivider(color = HighlightBar.copy(alpha = 0.35f))
+                        }
+                    }
+                }
+                AnimatedVisibility(
+                    visible = dccOffers.isNotEmpty(),
+                    enter = fadeIn(tween(150)) + slideInVertically(tween(150)) { -it / 2 },
+                    exit = fadeOut(tween(120)) + slideOutVertically(tween(120)) { -it / 2 }
+                ) {
+                    dccOffers.firstOrNull()?.let { offer ->
+                        Column {
+                            Surface(
+                                color = AccentBlue.copy(alpha = 0.14f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = S.dccFrom(offer.nick, truncateMiddle(offer.file, 32), formatBytes(offer.size)),
+                                        color = TextPrimary,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TextButton(
+                                        onClick = {
+                                            buzzAction()
+                                            client.acceptDccOffer(offer)
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(S.accept, color = AccentGreen, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            buzzAction()
+                                            client.rejectDccOffer(offer)
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(S.reject, color = AccentRed, fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                            HorizontalDivider(color = AccentBlue.copy(alpha = 0.35f))
+                        }
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .pointerInput(Unit) {
                         detectTapGestures(
                             onDoubleTap = {
                                 if (client.fontScale.value != 1.0f) {
@@ -1091,16 +1374,16 @@ private fun IrssiDroidApp(
                         modifier = Modifier.align(Alignment.Center).padding(24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Text("Brak aktywnego kanału", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Medium)
+                        Text(S.noActiveChannel, color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Medium)
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            "Otwórz menu po lewej, aby przełączyć kanał lub napisać PM.",
+                            S.noActiveChannelDesc,
                             color = TextMuted,
                             fontSize = 13.sp
                         )
                         Spacer(Modifier.height(16.dp))
                         Button(onClick = { scope.launch { drawerState.open() } }) {
-                            Text("Pokaż kanały")
+                            Text(S.showChannels)
                         }
                     }
                 } else {
@@ -1119,11 +1402,17 @@ private fun IrssiDroidApp(
                                         enabled = !isLoadingOlder,
                                         onClick = {
                                             val oldestId = currentMessages.first().id
+                                            olderBoundaryId = oldestId
+                                            pendingOlderRestore = Triple(
+                                                oldestId,
+                                                listState.firstVisibleItemIndex,
+                                                listState.firstVisibleItemScrollOffset
+                                            )
                                             client.loadMessages(activeChannel!!, beforeId = oldestId, limit = 100)
                                         }
                                     ) {
                                         Text(
-                                            if (isLoadingOlder) "Ładowanie..." else "Załaduj starsze wiadomości",
+                                            if (isLoadingOlder) S.loading else S.loadOlder,
                                             color = AccentBlue,
                                             fontSize = 12.sp
                                         )
@@ -1133,13 +1422,42 @@ private fun IrssiDroidApp(
                         }
 
                         items(currentMessages, key = { it.id }) { msg ->
+                            if (olderBoundaryId != null && msg.id == olderBoundaryId) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    HorizontalDivider(
+                                        color = AccentBlue.copy(alpha = 0.45f),
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = S.olderDivider,
+                                        color = AccentBlue.copy(alpha = 0.8f),
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    HorizontalDivider(
+                                        color = AccentBlue.copy(alpha = 0.45f),
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
                             val nickItem = nicklist.find { it.nick.equals(msg.nick, ignoreCase = true) }
                             val mark = findMarkFor(nickMarks, msg.network, msg.target, msg.nick)
+                            val showPreviews = activeChannel?.let {
+                                channelPreviewsOverride[it.key.lowercase()] ?: globalPreviewsEnabled
+                            } ?: globalPreviewsEnabled
                             MessageRow(
                                 msg = msg,
                                 nickItem = nickItem,
                                 mark = mark,
                                 fontScale = fontScale,
+                                previewsEnabled = showPreviews && msg.kind != "event",
+                                previewUrlProvider = { raw -> client.previewUrlFor(raw) },
                                 onNickClick = { clickedNick ->
                                     val ch = activeChannel
                                     if (ch != null && !ch.isPm && !clickedNick.equals(ch.ownNick, ignoreCase = true) && clickedNick != "*") {
@@ -1157,6 +1475,74 @@ private fun IrssiDroidApp(
                             )
                         }
                     }
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = activeChannel != null && !activeChannel!!.isPm && unreadMentions.isNotEmpty(),
+                        enter = fadeIn(tween(150)) + slideInVertically(tween(150)) { it / 2 },
+                        exit = fadeOut(tween(120)) + slideOutVertically(tween(120)) { it / 2 },
+                        modifier = Modifier.align(Alignment.BottomStart).padding(12.dp)
+                    ) {
+                        Surface(
+                            color = SurfaceElevated,
+                            shape = RoundedCornerShape(16.dp),
+                            tonalElevation = 2.dp,
+                            shadowElevation = 4.dp,
+                            modifier = Modifier.combinedClickable(
+                                onClick = {
+                                    buzzAction()
+                                    val ch = activeChannel ?: return@combinedClickable
+                                    val next = unreadMentions.firstOrNull() ?: return@combinedClickable
+                                    val idx = currentMessages.indexOfFirst { it.id == next.id }
+                                    if (idx >= 0) {
+                                        scope.launch { listState.animateScrollToItem(idx + 1) }
+                                    }
+                                    readMentionIds[ch.key] = (readMentionIds[ch.key].orEmpty()) + next.id
+                                },
+                                onLongClick = {
+                                    buzzLongPress()
+                                    showMentionsDialog = true
+                                }
+                            )
+                        ) {
+                            Text(
+                                text = S.mentionPill(unreadMentions.size),
+                                color = HighlightBar,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = !isAtBottom && currentMessages.size > 15,
+                        enter = fadeIn(tween(150)) + slideInVertically(tween(150)) { it / 2 },
+                        exit = fadeOut(tween(120)) + slideOutVertically(tween(120)) { it / 2 },
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp)
+                    ) {
+                        Surface(
+                            color = SurfaceElevated,
+                            shape = RoundedCornerShape(16.dp),
+                            tonalElevation = 2.dp,
+                            shadowElevation = 4.dp,
+                            modifier = Modifier.clickable {
+                                buzzAction()
+                                unseenWhileScrolledUp = 0
+                                scope.launch {
+                                    if (currentMessages.isNotEmpty()) {
+                                        listState.animateScrollToItem(currentMessages.size)
+                                    }
+                                }
+                            }
+                        ) {
+                            Text(
+                                text = if (unseenWhileScrolledUp > 0) S.jumpNew(unseenWhileScrolledUp) else S.jumpBottom,
+                                color = if (unseenWhileScrolledUp > 0) AccentGreen else AccentBlue,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
                 }
             }
         }
@@ -1178,12 +1564,22 @@ private fun IrssiDroidApp(
                 ChannelDrawerContent(
                     wsState = wsState,
                     irssiConnected = irssiConnected,
-                    channels = channels,
+                    channels = sortedChannels,
                     activeChannel = activeChannel,
                     compact = true,
-                    onSelect = { ch -> client.selectChannel(ch) },
-                    onLongPress = { ch -> drawerActionChannel = ch },
+                    onSelect = { ch ->
+                        buzzSwitch()
+                        client.selectChannel(ch)
+                    },
+                    onLongPress = { ch ->
+                        buzzLongPress()
+                        drawerActionChannel = ch
+                    },
                     onNew = { showNewDialog = true },
+                    onSort = {
+                        returnToAppMenu = false
+                        showSortDialog = true
+                    },
                     onOpenMenu = { showAppMenu = true },
                     onReconnect = { client.connect() }
                 )
@@ -1204,15 +1600,24 @@ private fun IrssiDroidApp(
                     ChannelDrawerContent(
                         wsState = wsState,
                         irssiConnected = irssiConnected,
-                        channels = channels,
+                        channels = sortedChannels,
                         activeChannel = activeChannel,
                         compact = false,
                         onSelect = { ch ->
+                            buzzSwitch()
                             client.selectChannel(ch)
                             scope.launch { drawerState.close() }
                         },
-                        onLongPress = { ch -> drawerActionChannel = ch },
+                        onLongPress = { ch ->
+                            buzzLongPress()
+                            drawerActionChannel = ch
+                        },
                         onNew = { showNewDialog = true },
+                        onSort = {
+                            scope.launch { drawerState.close() }
+                            returnToAppMenu = false
+                            showSortDialog = true
+                        },
                         onOpenMenu = {
                             scope.launch { drawerState.close() }
                             showAppMenu = true
@@ -1229,72 +1634,160 @@ private fun IrssiDroidApp(
     // --- Dialogs & Sheets ---
 
     if (showAppMenu) {
-        AlertDialog(
+        Dialog(
             onDismissRequest = { showAppMenu = false },
-            containerColor = SurfaceDark,
-            title = { Text("Ustawienia i narzędzia", color = AccentBlue, fontSize = 17.sp) },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .heightIn(max = DialogMaxHeight)
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    Text("POWIADOMIENIA I WYGLĄD", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = TextMuted)
-                    MenuActionRow("Powiadomienia (Ntfy)", color = HighlightBar) {
-                        showAppMenu = false
-                        returnToAppMenu = true
-                        client.fetchNotifySettings()
-                        showNotifyDialog = true
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            val menuMaxH = (LocalConfiguration.current.screenHeightDp - (if (isLandscape) 100 else 130)).coerceAtLeast(220).dp
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = SurfaceDark,
+                tonalElevation = 0.dp,
+                modifier = Modifier
+                    .fillMaxWidth(0.9f)
+                    .navigationBarsPadding()
+                    .padding(vertical = 8.dp)
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                    Text(
+                        S.settingsTitle,
+                        color = AccentBlue,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                    )
+                    HorizontalDivider(color = SurfaceElevated, modifier = Modifier.padding(top = 6.dp, bottom = 4.dp))
+                    Column(
+                        modifier = Modifier
+                            .heightIn(max = menuMaxH)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        Text(
+                            S.secNotifyAndLook,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextMuted,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                        )
+                        MenuActionRow(S.menuNotifications, color = HighlightBar, compact = true) {
+                            showAppMenu = false
+                            returnToAppMenu = true
+                            client.fetchNotifySettings()
+                            showNotifyDialog = true
+                        }
+                        MenuActionRow(S.menuColorsAlerts, color = AccentGreen, compact = true) {
+                            showAppMenu = false
+                            returnToAppMenu = true
+                            client.fetchMarks()
+                            showMarksListDialog = true
+                        }
+                        MenuActionRow(S.menuFilters, compact = true) {
+                            showAppMenu = false
+                            returnToAppMenu = true
+                            filterDialogChannel = null
+                            showFiltersDialog = true
+                        }
+                        MenuActionRow(S.menuTheme, compact = true) {
+                            showAppMenu = false
+                            returnToAppMenu = true
+                            showThemeDialog = true
+                        }
+                        MenuActionRow(S.menuLanguage, compact = true) {
+                            showAppMenu = false
+                            returnToAppMenu = true
+                            showLanguageDialog = true
+                        }
+                        MenuActionRow(S.menuHaptics, compact = true) {
+                            showAppMenu = false
+                            returnToAppMenu = true
+                            showHapticsDialog = true
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { client.setGlobalPreviewsEnabled(!globalPreviewsEnabled) }
+                                .padding(horizontal = 4.dp, vertical = 1.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                S.menuPreviews,
+                                color = TextPrimary,
+                                fontSize = 14.sp,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp)
+                            )
+                            Switch(
+                                checked = globalPreviewsEnabled,
+                                onCheckedChange = { client.setGlobalPreviewsEnabled(it) }
+                            )
+                        }
+                        HorizontalDivider(color = SurfaceElevated, modifier = Modifier.padding(vertical = 4.dp))
+                        Text(
+                            S.secIrssi,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextMuted,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                        )
+                        MenuActionRow(S.menuAutoop, compact = true) {
+                            showAppMenu = false
+                            returnToAppMenu = true
+                            client.fetchAutoop()
+                            showAutoopDialog = true
+                        }
+                        MenuActionRow(S.menuScripts, compact = true) {
+                            showAppMenu = false
+                            returnToAppMenu = true
+                            client.fetchScripts()
+                            showScriptsDialog = true
+                        }
+                        MenuActionRow(S.menuLogs, compact = true) {
+                            showAppMenu = false
+                            returnToAppMenu = true
+                            client.fetchLogs()
+                            showLogsDialog = true
+                        }
+                        MenuActionRow("${S.menuDccFiles}${if (dccOffers.isNotEmpty()) " (${dccOffers.size})" else ""}", color = if (dccOffers.isNotEmpty()) AccentGreen else TextPrimary, compact = true) {
+                            showAppMenu = false
+                            returnToAppMenu = true
+                            client.fetchDccFiles()
+                            showDccDialog = true
+                        }
+                        HorizontalDivider(color = SurfaceElevated, modifier = Modifier.padding(vertical = 4.dp))
+                        Text(
+                            S.secConnection,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextMuted,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                        )
+                        MenuActionRow(S.menuServerToken, compact = true) {
+                            showAppMenu = false
+                            returnToAppMenu = true
+                            showSettings = true
+                        }
+                        MenuActionRow(S.menuAbout, compact = true) {
+                            showAppMenu = false
+                            returnToAppMenu = true
+                            showAboutDialog = true
+                        }
+                        MenuActionRow(S.menuExit, color = AccentRed, compact = true) {
+                            showAppMenu = false
+                            onExitApp()
+                        }
                     }
-                    MenuActionRow("Kolory i alerty", color = AccentGreen) {
-                        showAppMenu = false
-                        returnToAppMenu = true
-                        client.fetchMarks()
-                        showMarksListDialog = true
-                    }
-                    MenuActionRow("Motyw kolorystyczny") {
-                        showAppMenu = false
-                        returnToAppMenu = true
-                        showThemeDialog = true
-                    }
-                    HorizontalDivider(color = SurfaceElevated, modifier = Modifier.padding(vertical = 6.dp))
-                    Text("IRSSI", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = TextMuted)
-                    MenuActionRow("Lista autoop") {
-                        showAppMenu = false
-                        returnToAppMenu = true
-                        client.fetchAutoop()
-                        showAutoopDialog = true
-                    }
-                    MenuActionRow("Skrypty i katalog") {
-                        showAppMenu = false
-                        returnToAppMenu = true
-                        client.fetchScripts()
-                        showScriptsDialog = true
-                    }
-                    MenuActionRow("Logi irssi") {
-                        showAppMenu = false
-                        returnToAppMenu = true
-                        client.fetchLogs()
-                        showLogsDialog = true
-                    }
-                    HorizontalDivider(color = SurfaceElevated, modifier = Modifier.padding(vertical = 6.dp))
-                    Text("POŁĄCZENIE", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = TextMuted)
-                    MenuActionRow("Serwer i token") {
-                        showAppMenu = false
-                        returnToAppMenu = true
-                        showSettings = true
-                    }
-                    MenuActionRow("Wyjdź z aplikacji", color = AccentRed) {
-                        showAppMenu = false
-                        onExitApp()
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(
+                            onClick = { showAppMenu = false },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp)
+                        ) { Text(S.close) }
                     }
                 }
-            },
-            confirmButton = {},
-            dismissButton = {
-                TextButton(onClick = { showAppMenu = false }) { Text("Zamknij") }
             }
-        )
+        }
     }
 
     drawerActionChannel?.let { ch ->
@@ -1305,6 +1798,10 @@ private fun IrssiDroidApp(
                 drawerActionChannel = null
                 client.requestWhois(ch.network, ch.target)
             },
+            onNickMarks = {
+                drawerActionChannel = null
+                markDialogTarget = Triple(ch.network, "", ch.target)
+            },
             onMarkRead = {
                 drawerActionChannel = null
                 client.markRead(ch)
@@ -1313,6 +1810,11 @@ private fun IrssiDroidApp(
                 drawerActionChannel = null
                 val nextMode = if (ch.notifyMode == "mute") "default" else "mute"
                 client.setChannelNotifyMode(ch, nextMode)
+            },
+            onFilters = {
+                drawerActionChannel = null
+                filterDialogChannel = ch
+                showFiltersDialog = true
             },
             onToggleIgnore = {
                 drawerActionChannel = null
@@ -1342,6 +1844,24 @@ private fun IrssiDroidApp(
                 drawerActionChannel = null
                 client.setPinned(ch, !ch.pinned)
             },
+            onMoveUp = {
+                val grp = when {
+                    ch.pinned -> sortedChannels.filter { it.pinned }
+                    ch.isPm -> sortedChannels.filter { !it.pinned && it.isPm }
+                    else -> sortedChannels.filter { !it.pinned && !it.isPm }
+                }
+                client.moveChannelInGroup(ch, -1, grp)
+                drawerActionChannel = null
+            },
+            onMoveDown = {
+                val grp = when {
+                    ch.pinned -> sortedChannels.filter { it.pinned }
+                    ch.isPm -> sortedChannels.filter { !it.pinned && it.isPm }
+                    else -> sortedChannels.filter { !it.pinned && !it.isPm }
+                }
+                client.moveChannelInGroup(ch, 1, grp)
+                drawerActionChannel = null
+            },
             onClearHistory = {
                 drawerActionChannel = null
                 client.clearHistory(ch)
@@ -1369,29 +1889,52 @@ private fun IrssiDroidApp(
     if (showChannelNotifyDialog && activeChannel != null) {
         ChannelNotifyDialog(
             channel = activeChannel!!,
+            previewOverride = channelPreviewsOverride[activeChannel!!.key.lowercase()],
+            globalPreviewsEnabled = globalPreviewsEnabled,
+            pmHapticOverride = pmHapticOverride[activeChannel!!.key.lowercase()],
+            globalPmHapticEnabled = hapticSettings.enabled && hapticSettings.onPmMessage,
             onDismiss = { showChannelNotifyDialog = false },
             onSelectMode = { mode ->
                 client.setChannelNotifyMode(activeChannel!!, mode)
                 showChannelNotifyDialog = false
+            },
+            onSelectPreview = { v ->
+                client.setChannelPreviewsOverride(activeChannel!!.key, v)
+            },
+            onSelectPmHaptic = { v ->
+                client.setPmHapticOverride(activeChannel!!.key, v)
             }
         )
     }
 
     if (showChannelSettingsDialog && activeChannel != null && !activeChannel!!.isPm) {
+        val ch = activeChannel!!
+        val hasOverride = channelFilters.containsKey(ch.key.lowercase())
+        val initialFilters = channelFilters[ch.key.lowercase()] ?: globalFilters
         ChannelSettingsDialog(
-            channel = activeChannel!!,
+            channel = ch,
             info = channelModeInfo,
+            initialFilters = initialFilters,
+            hasCustomFilterOverride = hasOverride,
             onDismiss = { showChannelSettingsDialog = false },
             onToggleMode = { flag, enable ->
-                client.setChannelMode(activeChannel!!.network, activeChannel!!.target, (if (enable) "+" else "-") + flag)
+                client.setChannelMode(ch.network, ch.target, (if (enable) "+" else "-") + flag)
             },
             onSetParamMode = { mode ->
-                client.setChannelMode(activeChannel!!.network, activeChannel!!.target, mode)
+                client.setChannelMode(ch.network, ch.target, mode)
             },
             onSetTopic = { topic ->
-                client.setChannelTopic(activeChannel!!.network, activeChannel!!.target, topic)
+                client.setChannelTopic(ch.network, ch.target, topic)
             },
-            onRefresh = { client.requestChannelInfo(activeChannel) }
+            onSaveFilters = { f ->
+                client.setChannelFilters(ch.key, f)
+                Toast.makeText(context, "Zapisano filtry dla ${ch.target}", Toast.LENGTH_SHORT).show()
+            },
+            onResetFilters = {
+                client.clearChannelFilters(ch.key)
+                Toast.makeText(context, "Przywrócono filtry globalne", Toast.LENGTH_SHORT).show()
+            },
+            onRefresh = { client.requestChannelInfo(ch) }
         )
     }
 
@@ -1401,16 +1944,16 @@ private fun IrssiDroidApp(
             containerColor = SurfaceDark,
             title = {
                 Text(
-                    if (target.isPm) "Zamknąć rozmowę z ${target.target}?"
-                    else "Zamierzasz wyjść z kanału ${target.target}",
+                    if (target.isPm) S.closePmTitle(target.target)
+                    else S.closeChanTitle(target.target),
                     color = TextPrimary,
                     fontSize = 18.sp
                 )
             },
             text = {
                 Text(
-                    if (target.isPm) "Okno PM zostanie zamknięte w irssi. Historia w bazie zostanie zachowana."
-                    else "Okno kanału zostanie zamknięte w irssi (/part + WINDOW CLOSE). Historia w bazie zostanie zachowana.",
+                    if (target.isPm) S.closePmBody
+                    else S.closeChanBody,
                     color = TextMuted,
                     fontSize = 13.sp
                 )
@@ -1423,12 +1966,12 @@ private fun IrssiDroidApp(
                         showCloseDialog = null
                     }
                 ) {
-                    Text(if (target.isPm) "Zamknij" else "Wyjdź")
+                    Text(if (target.isPm) S.closePmBtn else S.closeChanBtn)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showCloseDialog = null }) {
-                    Text("Anuluj")
+                    Text(S.cancel)
                 }
             }
         )
@@ -1451,25 +1994,40 @@ private fun IrssiDroidApp(
 
     if (showNickSheet && activeChannel != null) {
         val ch = activeChannel!!
+        var nickSearch by remember(ch.key) { mutableStateOf("") }
+        val filteredNicks = remember(nicklist, nickSearch) {
+            val q = nickSearch.trim().lowercase()
+            if (q.isEmpty()) nicklist else nicklist.filter { it.nick.lowercase().contains(q) }
+        }
         ModalBottomSheet(
             onDismissRequest = { showNickSheet = false },
             containerColor = SurfaceDark
         ) {
             Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
                 Text(
-                    "Użytkownicy na ${ch.target} (${nicklist.size})",
+                    S.usersOn(ch.target, filteredNicks.size, nicklist.size),
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 16.sp,
                     color = TextPrimary
                 )
                 Text(
-                    "Kliknij: otwórz PM • Przytrzymaj: zarządzaj (+v, +o, kick, ban)",
+                    S.usersHint,
                     fontSize = 11.sp,
                     color = TextMuted
                 )
-                Spacer(Modifier.height(10.dp))
+                if (nicklist.size > 12) {
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = nickSearch,
+                        onValueChange = { nickSearch = it },
+                        placeholder = { Text(S.searchNick, fontSize = 13.sp) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
                 LazyColumn(modifier = Modifier.heightIn(max = DialogMaxHeight)) {
-                    items(nicklist, key = { it.nick }) { n ->
+                    items(filteredNicks, key = { it.nick }) { n ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1479,6 +2037,7 @@ private fun IrssiDroidApp(
                                         client.openQuery(ch.network, n.nick, switchImmediately = true)
                                     },
                                     onLongClick = {
+                                        buzzLongPress()
                                         selectedNickForMod = n
                                     }
                                 )
@@ -1933,6 +2492,181 @@ private fun IrssiDroidApp(
         )
     }
 
+    if (showMentionsDialog && activeChannel != null) {
+        val ch = activeChannel!!
+        MentionsListDialog(
+            channelTarget = ch.target,
+            mentions = unreadMentions,
+            onDismiss = { showMentionsDialog = false },
+            onJump = { msg ->
+                showMentionsDialog = false
+                val idx = currentMessages.indexOfFirst { it.id == msg.id }
+                if (idx >= 0) {
+                    scope.launch { listState.animateScrollToItem(idx + 1) }
+                }
+                readMentionIds[ch.key] = (readMentionIds[ch.key].orEmpty()) + msg.id
+            },
+            onClearAll = {
+                readMentionIds[ch.key] = (readMentionIds[ch.key].orEmpty()) + unreadMentions.map { it.id }
+                showMentionsDialog = false
+            }
+        )
+    }
+
+    if (showSortDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showSortDialog = false
+                if (returnToAppMenu) { returnToAppMenu = false; showAppMenu = true }
+            },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier.fillMaxWidth(0.9f),
+            containerColor = SurfaceDark,
+            title = { Text(S.sortTitle, color = AccentBlue, fontSize = 17.sp) },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    val sortOpts = listOf(
+                        ChannelSortMode.ACTIVITY to S.sortActivity,
+                        ChannelSortMode.ALPHA to S.sortAlpha,
+                        ChannelSortMode.CUSTOM to S.sortCustom
+                    )
+                    sortOpts.forEach { (mode, label) ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    client.setChannelSortMode(mode)
+                                    showSortDialog = false
+                                    if (returnToAppMenu) { returnToAppMenu = false; showAppMenu = true }
+                                }
+                                .padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = channelSortMode == mode,
+                                onClick = {
+                                    client.setChannelSortMode(mode)
+                                    showSortDialog = false
+                                    if (returnToAppMenu) { returnToAppMenu = false; showAppMenu = true }
+                                }
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(label, color = TextPrimary, fontSize = 14.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = {
+                    showSortDialog = false
+                    if (returnToAppMenu) { returnToAppMenu = false; showAppMenu = true }
+                }) { Text(S.close) }
+            }
+        )
+    }
+
+    if (showLanguageDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showLanguageDialog = false
+                if (returnToAppMenu) { returnToAppMenu = false; showAppMenu = true }
+            },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier.fillMaxWidth(0.9f),
+            containerColor = SurfaceDark,
+            title = { Text(S.languageTitle, color = AccentBlue, fontSize = 17.sp) },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    AppLang.entries.forEach { lang ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    client.setAppLang(lang)
+                                    showLanguageDialog = false
+                                    if (returnToAppMenu) { returnToAppMenu = false; showAppMenu = true }
+                                }
+                                .padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = appLang == lang,
+                                onClick = {
+                                    client.setAppLang(lang)
+                                    showLanguageDialog = false
+                                    if (returnToAppMenu) { returnToAppMenu = false; showAppMenu = true }
+                                }
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(lang.label, color = TextPrimary, fontSize = 14.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = {
+                    showLanguageDialog = false
+                    if (returnToAppMenu) { returnToAppMenu = false; showAppMenu = true }
+                }) { Text(S.close) }
+            }
+        )
+    }
+
+    if (showHapticsDialog) {
+        HapticsSettingsDialog(
+            initial = hapticSettings,
+            onDismiss = {
+                showHapticsDialog = false
+                if (returnToAppMenu) { returnToAppMenu = false; showAppMenu = true }
+            },
+            onSave = { next ->
+                client.setHapticSettings(next)
+                showHapticsDialog = false
+                if (returnToAppMenu) { returnToAppMenu = false; showAppMenu = true }
+                Toast.makeText(context, "Zapisano ustawienia haptyki", Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+
+    if (showAboutDialog) {
+        AboutDialog(
+            onDismiss = {
+                showAboutDialog = false
+                if (returnToAppMenu) { returnToAppMenu = false; showAppMenu = true }
+            }
+        )
+    }
+
+    if (showDccDialog) {
+        DccFilesDialog(
+            offers = dccOffers,
+            files = dccFiles,
+            onDismiss = {
+                showDccDialog = false
+                if (returnToAppMenu) { returnToAppMenu = false; showAppMenu = true }
+            },
+            onRefresh = { client.fetchDccFiles() },
+            onAccept = { client.acceptDccOffer(it) },
+            onReject = { client.rejectDccOffer(it) },
+            onDownload = { name ->
+                try {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(client.dccDownloadUrl(name))))
+                } catch (_: Exception) {
+                    Toast.makeText(context, "Nie można otworzyć pobierania", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onDelete = { client.deleteDccFile(it) }
+        )
+    }
+
     if (showLogsDialog) {
         LogsDialog(
             activeLogs = logFiles,
@@ -1972,6 +2706,45 @@ private fun IrssiDroidApp(
             },
             onDeleteAll = {
                 client.deleteAllNickMarks()
+            }
+        )
+    }
+
+    if (showFiltersDialog) {
+        val targetCh = filterDialogChannel
+        val hasOverride = targetCh != null && channelFilters.containsKey(targetCh.key.lowercase())
+        val initialFilters = if (targetCh != null) {
+            channelFilters[targetCh.key.lowercase()] ?: globalFilters
+        } else {
+            globalFilters
+        }
+        EventFiltersDialog(
+            channel = targetCh,
+            initial = initialFilters,
+            hasCustomOverride = hasOverride,
+            onDismiss = {
+                showFiltersDialog = false
+                filterDialogChannel = null
+                if (returnToAppMenu) { returnToAppMenu = false; showAppMenu = true }
+            },
+            onSaveGlobal = { f ->
+                client.setGlobalFilters(f)
+                showFiltersDialog = false
+                filterDialogChannel = null
+                if (returnToAppMenu) { returnToAppMenu = false; showAppMenu = true }
+                Toast.makeText(context, "Zapisano globalne filtry wyświetlania", Toast.LENGTH_SHORT).show()
+            },
+            onSaveChannel = { key, f ->
+                client.setChannelFilters(key, f)
+                showFiltersDialog = false
+                filterDialogChannel = null
+                Toast.makeText(context, "Zapisano filtry dla ${targetCh?.target}", Toast.LENGTH_SHORT).show()
+            },
+            onResetChannel = { key ->
+                client.clearChannelFilters(key)
+                showFiltersDialog = false
+                filterDialogChannel = null
+                Toast.makeText(context, "Przywrócono filtry globalne", Toast.LENGTH_SHORT).show()
             }
         )
     }
@@ -2122,7 +2895,7 @@ private fun WhoisRow(label: String, value: String) {
 }
 
 @Composable
-private fun MenuActionRow(label: String, color: Color = TextPrimary, onClick: () -> Unit) {
+private fun MenuActionRow(label: String, color: Color = TextPrimary, compact: Boolean = false, onClick: () -> Unit) {
     Text(
         text = label,
         color = color,
@@ -2130,7 +2903,7 @@ private fun MenuActionRow(label: String, color: Color = TextPrimary, onClick: ()
         modifier = Modifier
             .fillMaxWidth()
             .clickable { onClick() }
-            .padding(vertical = 10.dp, horizontal = 4.dp)
+            .padding(vertical = if (compact) 6.dp else 10.dp, horizontal = 4.dp)
     )
 }
 
@@ -2139,13 +2912,17 @@ private fun DrawerContextDialog(
     channel: ChannelInfo,
     onDismiss: () -> Unit,
     onWhois: () -> Unit,
+    onNickMarks: () -> Unit,
     onMarkRead: () -> Unit,
     onToggleMute: () -> Unit,
+    onFilters: () -> Unit,
     onToggleIgnore: () -> Unit,
     onDccSend: () -> Unit,
     onChannelSettings: () -> Unit,
     onShowUsers: () -> Unit,
     onTogglePin: () -> Unit,
+    onMoveUp: () -> Unit,
+    onMoveDown: () -> Unit,
     onClearHistory: () -> Unit,
     onClose: () -> Unit
 ) {
@@ -2161,30 +2938,41 @@ private fun DrawerContextDialog(
                     .heightIn(max = DialogMaxHeight)
                     .verticalScroll(rememberScrollState())
             ) {
+                val DS = LocalStrings.current
                 if (channel.isPm) {
                     MenuActionRow("Whois", onClick = onWhois)
-                    MenuActionRow("Wyślij plik (DCC)", color = AccentBlue, onClick = onDccSend)
+                    MenuActionRow(DS.menuColorsAlerts, color = AccentGreen, onClick = onNickMarks)
+                    MenuActionRow(DS.ctxDccSend, color = AccentBlue, onClick = onDccSend)
                     MenuActionRow(
-                        if (channel.ignored) "Przestań ignorować" else "Ignoruj",
+                        if (channel.ignored) DS.ctxUnignore else DS.ctxIgnore,
                         color = if (channel.ignored) AccentGreen else HighlightBar,
                         onClick = onToggleIgnore
                     )
                 } else {
-                    MenuActionRow("Ustawienia kanału", onClick = onChannelSettings)
-                    MenuActionRow("Lista użytkowników", onClick = onShowUsers)
+                    MenuActionRow(DS.ctxChannelSettings, onClick = onChannelSettings)
+                    MenuActionRow(DS.ctxUserList, onClick = onShowUsers)
                 }
-                MenuActionRow("Oznacz jako przeczytane", onClick = onMarkRead)
+                MenuActionRow(DS.ctxMarkRead, onClick = onMarkRead)
                 MenuActionRow(
-                    if (channel.notifyMode == "mute") "Odcisz powiadomienia" else "Wycisz powiadomienia",
+                    if (channel.notifyMode == "mute") DS.ctxUnmute else DS.ctxMute,
                     onClick = onToggleMute
                 )
+                if (!channel.isPm) {
+                    MenuActionRow(DS.ctxChannelFilters, color = AccentBlue, onClick = onFilters)
+                }
                 MenuActionRow(
-                    if (channel.pinned) "Odepnij z góry" else "Przypnij na górze",
+                    if (channel.pinned) DS.ctxUnpin else DS.ctxPin,
                     onClick = onTogglePin
                 )
-                MenuActionRow("Wyczyść historię", onClick = onClearHistory)
+                MenuActionRow(DS.ctxMoveUp, onClick = onMoveUp)
+                MenuActionRow(DS.ctxMoveDown, onClick = onMoveDown)
+                MenuActionRow(DS.ctxClearHistory, onClick = onClearHistory)
                 HorizontalDivider(color = SurfaceElevated, modifier = Modifier.padding(vertical = 6.dp))
-                MenuActionRow("ZAMKNIJ", color = AccentRed, onClick = onClose)
+                MenuActionRow(
+                    if (channel.isPm) DS.ctxCloseChat else DS.ctxLeaveChannel,
+                    color = AccentRed,
+                    onClick = onClose
+                )
             }
         },
         confirmButton = {},
@@ -2198,18 +2986,34 @@ private fun DrawerContextDialog(
 private fun ChannelSettingsDialog(
     channel: ChannelInfo,
     info: ChannelModeInfo?,
+    initialFilters: EventFilters,
+    hasCustomFilterOverride: Boolean,
     onDismiss: () -> Unit,
     onToggleMode: (Char, Boolean) -> Unit,
     onSetParamMode: (String) -> Unit,
     onSetTopic: (String) -> Unit,
+    onSaveFilters: (EventFilters) -> Unit,
+    onResetFilters: () -> Unit,
     onRefresh: () -> Unit
 ) {
+    var tab by remember { mutableStateOf(0) }
     val activeModes = info?.mode?.substringBefore(" ").orEmpty()
     var topicInput by remember(info?.topic) { mutableStateOf(info?.topic ?: channel.topic) }
     var keyInput by remember(info?.key) { mutableStateOf(info?.key.orEmpty()) }
     var limitInput by remember(info?.limit) { mutableStateOf(if ((info?.limit ?: 0) > 0) info!!.limit.toString() else "") }
     var customMode by remember { mutableStateOf("") }
     var listMask by remember { mutableStateOf("") }
+
+    var useCustom by remember(channel.key, hasCustomFilterOverride) { mutableStateOf(hasCustomFilterOverride) }
+    var chatOnly by remember(initialFilters) { mutableStateOf(initialFilters.chatOnly) }
+    var showJoin by remember(initialFilters) { mutableStateOf(initialFilters.showJoin) }
+    var showPart by remember(initialFilters) { mutableStateOf(initialFilters.showPart) }
+    var showQuit by remember(initialFilters) { mutableStateOf(initialFilters.showQuit) }
+    var showNick by remember(initialFilters) { mutableStateOf(initialFilters.showNick) }
+    var showMode by remember(initialFilters) { mutableStateOf(initialFilters.showMode) }
+    var showTopic by remember(initialFilters) { mutableStateOf(initialFilters.showTopic) }
+    var showKickBan by remember(initialFilters) { mutableStateOf(initialFilters.showKickBan) }
+    val filterDetailsEnabled = !chatOnly && useCustom
 
     val rfcFlags = listOf(
         'n' to "Bez wiadomości z zewnątrz (+n)",
@@ -2232,19 +3036,28 @@ private fun ChannelSettingsDialog(
         title = {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
                 Text("Ustawienia ${channel.target}", color = TextPrimary, fontSize = 17.sp)
-                IconButton(onClick = onRefresh) {
-                    Icon(Icons.Default.Refresh, contentDescription = "Odśwież", tint = AccentBlue)
+                if (tab == 0) {
+                    IconButton(onClick = onRefresh) {
+                        Icon(Icons.Default.Refresh, contentDescription = "Odśwież", tint = AccentBlue)
+                    }
                 }
             }
         },
         text = {
             Column(
-                modifier = Modifier
-                    .heightIn(max = DialogMaxHeight)
-                    .verticalScroll(rememberScrollState()),
+                modifier = Modifier.heightIn(max = DialogMaxHeight),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("Aktualne tryby: ${info?.mode?.ifBlank { "brak" } ?: "ładowanie..."}", fontSize = 11.sp, color = AccentBlue, fontFamily = FontFamily.Monospace)
+                TabRow(selectedTabIndex = tab, containerColor = SurfaceDark, contentColor = AccentBlue) {
+                    Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text(LocalStrings.current.tabModesTopic, fontSize = 12.sp) })
+                    Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text(LocalStrings.current.tabFilters, fontSize = 12.sp) })
+                }
+                if (tab == 0) {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("Aktualne tryby: ${info?.mode?.ifBlank { "brak" } ?: "ładowanie..."}", fontSize = 11.sp, color = AccentBlue, fontFamily = FontFamily.Monospace)
 
                 // Topic
                 OutlinedTextField(
@@ -2339,6 +3152,64 @@ private fun ChannelSettingsDialog(
                         modifier = Modifier.align(Alignment.CenterVertically)
                     ) { Text("OK", fontSize = 11.sp) }
                 }
+                    }
+                } else {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            "Włączony = pokazuj na czacie • Wyłączony = ukryj (nic nie ginie z historii SQLite ani logów).",
+                            color = TextMuted,
+                            fontSize = 11.sp
+                        )
+                        SwitchRow("Własne filtry dla tego kanału", useCustom) { useCustom = it }
+                        HorizontalDivider(color = SurfaceElevated, modifier = Modifier.padding(vertical = 4.dp))
+                        SwitchRow("Tylko rozmowy (ukryj wszystkie statusy)", chatOnly, useCustom) { chatOnly = it }
+                        HorizontalDivider(color = SurfaceElevated, modifier = Modifier.padding(vertical = 4.dp))
+                        SwitchRow("Pokaż JOIN (dołączenia)", showJoin, filterDetailsEnabled) { showJoin = it }
+                        SwitchRow("Pokaż PART (wyjścia z kanału)", showPart, filterDetailsEnabled) { showPart = it }
+                        SwitchRow("Pokaż QUIT (rozłączenia z sieci)", showQuit, filterDetailsEnabled) { showQuit = it }
+                        SwitchRow("Pokaż NICK (zmiany nicków)", showNick, filterDetailsEnabled) { showNick = it }
+                        SwitchRow("Pokaż MODE (+o / +v / +h / tryby)", showMode, filterDetailsEnabled) { showMode = it }
+                        SwitchRow("Pokaż TOPIC (zmiany tematu)", showTopic, filterDetailsEnabled) { showTopic = it }
+                        SwitchRow("Pokaż KICK / BAN", showKickBan, filterDetailsEnabled) { showKickBan = it }
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            if (hasCustomFilterOverride) {
+                                TextButton(onClick = {
+                                    useCustom = false
+                                    onResetFilters()
+                                }) {
+                                    Text("Przywróć globalne", color = HighlightBar, fontSize = 12.sp)
+                                }
+                            }
+                            Spacer(Modifier.weight(1f))
+                            Button(onClick = {
+                                if (!useCustom) {
+                                    onResetFilters()
+                                } else {
+                                    onSaveFilters(
+                                        EventFilters(
+                                            chatOnly = chatOnly,
+                                            showJoin = showJoin,
+                                            showPart = showPart,
+                                            showQuit = showQuit,
+                                            showNick = showNick,
+                                            showMode = showMode,
+                                            showTopic = showTopic,
+                                            showKickBan = showKickBan
+                                        )
+                                    )
+                                }
+                            }) { Text("Zapisz", fontSize = 12.sp) }
+                        }
+                    }
+                }
             }
         },
         confirmButton = {},
@@ -2378,11 +3249,13 @@ private fun ChannelDrawerContent(
     onSelect: (ChannelInfo) -> Unit,
     onLongPress: (ChannelInfo) -> Unit,
     onNew: () -> Unit,
+    onSort: () -> Unit,
     onOpenMenu: () -> Unit,
     onReconnect: () -> Unit
 ) {
-    val chans = channels.filter { !it.isPm }
-    val pms = channels.filter { it.isPm }
+    val pinned = channels.filter { it.pinned }
+    val pms = channels.filter { !it.pinned && it.isPm }
+    val chans = channels.filter { !it.pinned && !it.isPm }
 
     Column(modifier = Modifier.fillMaxSize().then(if (compact) Modifier else Modifier.statusBarsPadding().navigationBarsPadding())) {
         Row(
@@ -2414,10 +3287,18 @@ private fun ChannelDrawerContent(
                 )
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onNew, modifier = Modifier.size(if (compact) 32.dp else 38.dp)) {
+                IconButton(onClick = onSort, modifier = Modifier.size(if (compact) 30.dp else 36.dp)) {
+                    Icon(
+                        painter = painterResource(id = R.drawable.ic_swap_vert),
+                        contentDescription = LocalStrings.current.menuSort,
+                        tint = TextPrimary,
+                        modifier = Modifier.size(if (compact) 18.dp else 21.dp)
+                    )
+                }
+                IconButton(onClick = onNew, modifier = Modifier.size(if (compact) 30.dp else 36.dp)) {
                     Icon(Icons.Default.Add, contentDescription = "Nowy kanał / PM", tint = AccentBlue, modifier = Modifier.size(if (compact) 18.dp else 22.dp))
                 }
-                IconButton(onClick = onOpenMenu, modifier = Modifier.size(if (compact) 32.dp else 38.dp)) {
+                IconButton(onClick = onOpenMenu, modifier = Modifier.size(if (compact) 30.dp else 36.dp)) {
                     Icon(Icons.Default.Settings, contentDescription = "Ustawienia i narzędzia", tint = TextPrimary, modifier = Modifier.size(if (compact) 18.dp else 22.dp))
                 }
             }
@@ -2425,9 +3306,31 @@ private fun ChannelDrawerContent(
         HorizontalDivider(color = SurfaceElevated)
 
         LazyColumn(modifier = Modifier.weight(1f)) {
+            if (pinned.isNotEmpty()) {
+                item {
+                    SectionLabel(LocalStrings.current.sectionPinned)
+                }
+                items(pinned, key = { "pin_" + it.key }) { ch ->
+                    ChannelRow(
+                        ch,
+                        isSelected = ch.key == activeChannel?.key,
+                        compact = compact,
+                        onClick = { onSelect(ch) },
+                        onLongClick = { onLongPress(ch) }
+                    )
+                }
+                if (pms.isNotEmpty() || chans.isNotEmpty()) {
+                    item {
+                        HorizontalDivider(
+                            color = SurfaceElevated,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
             if (pms.isNotEmpty()) {
                 item {
-                    SectionLabel("WIADOMOŚCI PRYWATNE")
+                    SectionLabel(LocalStrings.current.sectionPms)
                 }
                 items(pms, key = { it.key }) { ch ->
                     ChannelRow(
@@ -2438,21 +3341,48 @@ private fun ChannelDrawerContent(
                         onLongClick = { onLongPress(ch) }
                     )
                 }
+                if (chans.isNotEmpty()) {
+                    item {
+                        HorizontalDivider(
+                            color = SurfaceElevated,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
             }
-            item {
-                SectionLabel("KANAŁY")
-            }
-            items(chans, key = { it.key }) { ch ->
-                ChannelRow(
-                    ch,
-                    isSelected = ch.key == activeChannel?.key,
-                    compact = compact,
-                    onClick = { onSelect(ch) },
-                    onLongClick = { onLongPress(ch) }
-                )
+            if (chans.isNotEmpty()) {
+                item {
+                    SectionLabel(LocalStrings.current.sectionChannels)
+                }
+                items(chans, key = { it.key }) { ch ->
+                    ChannelRow(
+                        ch,
+                        isSelected = ch.key == activeChannel?.key,
+                        compact = compact,
+                        onClick = { onSelect(ch) },
+                        onLongClick = { onLongPress(ch) }
+                    )
+                }
             }
         }
     }
+}
+
+private fun sortChannelsList(
+    channels: List<ChannelInfo>,
+    mode: ChannelSortMode,
+    customOrder: List<String>
+): List<ChannelInfo> {
+    val orderMap = customOrder.withIndex().associate { (i, k) -> k.lowercase() to i }
+    val cmp = when (mode) {
+        ChannelSortMode.ALPHA -> compareBy<ChannelInfo> { it.target.lowercase() }
+        ChannelSortMode.ACTIVITY -> compareByDescending<ChannelInfo> { it.lastMsgTs }.thenBy { it.target.lowercase() }
+        ChannelSortMode.CUSTOM -> compareBy<ChannelInfo> { orderMap[it.key.lowercase()] ?: Int.MAX_VALUE }.thenBy { it.target.lowercase() }
+    }
+    val pinned = channels.filter { it.pinned }.sortedWith(cmp)
+    val pms = channels.filter { !it.pinned && it.isPm }.sortedWith(cmp)
+    val chans = channels.filter { !it.pinned && !it.isPm }.sortedWith(cmp)
+    return pinned + pms + chans
 }
 
 @Composable
@@ -2462,7 +3392,7 @@ private fun SectionLabel(title: String) {
         fontSize = 10.sp,
         fontWeight = FontWeight.Bold,
         color = TextMuted,
-        modifier = Modifier.padding(start = 12.dp, top = 8.dp, bottom = 4.dp)
+        modifier = Modifier.padding(start = 12.dp, top = 6.dp, bottom = 2.dp)
     )
 }
 
@@ -2480,25 +3410,44 @@ private fun ChannelRow(
             .fillMaxWidth()
             .background(if (isSelected) SurfaceElevated else Color.Transparent)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(horizontal = if (compact) 10.dp else 16.dp, vertical = if (compact) 7.dp else 11.dp),
+            .padding(horizontal = if (compact) 10.dp else 14.dp, vertical = if (compact) 4.dp else 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (ch.pinned) {
-                    Text("📌 ", fontSize = 11.sp)
+                    Text("📌 ", fontSize = 10.sp)
                 }
+                val isOffline = !ch.isPm && !ch.joined
+                val hasHighlight = !isOffline && ch.highlightCount > 0
                 Text(
                     text = ch.target,
-                    color = if (ch.unreadCount > 0 || isSelected) TextPrimary else TextMuted,
-                    fontWeight = if (ch.unreadCount > 0 || isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                    fontSize = 15.sp,
+                    color = when {
+                        isOffline -> TextMuted.copy(alpha = 0.55f)
+                        hasHighlight -> HighlightBar
+                        ch.unreadCount > 0 || isSelected -> TextPrimary
+                        else -> TextMuted
+                    },
+                    fontWeight = when {
+                        hasHighlight -> FontWeight.Bold
+                        !isOffline && (ch.unreadCount > 0 || isSelected) -> FontWeight.SemiBold
+                        else -> FontWeight.Normal
+                    },
+                    fontSize = 14.sp,
+                    lineHeight = 17.sp,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = if (isSelected) TextOverflow.Clip else TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .then(if (isSelected) Modifier.basicMarquee(initialDelayMillis = 1200) else Modifier)
                 )
+                if (isOffline) {
+                    Spacer(Modifier.width(6.dp))
+                    Text(LocalStrings.current.offlineTag, fontSize = 9.sp, color = AccentRed.copy(alpha = 0.85f))
+                }
                 if (ch.ignored) {
                     Spacer(Modifier.width(6.dp))
-                    Text("ignorowany", fontSize = 9.sp, color = AccentRed)
+                    Text(LocalStrings.current.ignoredTag, fontSize = 9.sp, color = AccentRed)
                 }
                 if (ch.network.isNotBlank()) {
                     Spacer(Modifier.width(6.dp))
@@ -2509,7 +3458,8 @@ private fun ChannelRow(
                 Text(
                     text = ch.lastMsgPreview,
                     color = TextMuted,
-                    fontSize = 12.sp,
+                    fontSize = 11.sp,
+                    lineHeight = 14.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -2530,6 +3480,7 @@ private fun ChannelRow(
 
 @Composable
 private fun BadgeBox(label: String, bg: Color, fg: Color) {
+    val display = label.toIntOrNull()?.let { if (it > 999) "999+" else it.toString() } ?: label
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(10.dp))
@@ -2537,8 +3488,22 @@ private fun BadgeBox(label: String, bg: Color, fg: Color) {
             .padding(horizontal = 7.dp, vertical = 2.dp),
         contentAlignment = Alignment.Center
     ) {
-        Text(label, color = fg, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        Text(
+            display,
+            color = fg,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum")
+        )
     }
+}
+
+private fun truncateMiddle(text: String, maxLen: Int): String {
+    if (text.length <= maxLen || maxLen < 10) return text
+    val head = (maxLen - 1) / 2
+    val tail = maxLen - 1 - head
+    return text.take(head) + "…" + text.takeLast(tail)
 }
 
 private fun androidx.compose.ui.text.AnnotatedString.Builder.appendWithLinks(
@@ -2583,12 +3548,470 @@ private fun androidx.compose.ui.text.AnnotatedString.Builder.appendWithLinks(
     }
 }
 
+private val previewBitmapCache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
+    override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+}
+private val failedPreviewUrls = LruCache<String, Boolean>(200)
+private val previewUrlRegex = Regex("""https?://[^\s<>"')\]]+""", RegexOption.IGNORE_CASE)
+
+@Composable
+private fun LinkImagePreview(rawUrl: String, proxyUrl: String) {
+    val context = LocalContext.current
+    var bitmap by remember(proxyUrl) { mutableStateOf(previewBitmapCache.get(proxyUrl)) }
+    var failed by remember(proxyUrl) { mutableStateOf(failedPreviewUrls.get(proxyUrl) == true) }
+
+    LaunchedEffect(proxyUrl) {
+        if (bitmap != null || failed) return@LaunchedEffect
+        val loaded = withContext(Dispatchers.IO) {
+            try {
+                val conn = (URL(proxyUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 6000
+                    readTimeout = 8000
+                    instanceFollowRedirects = true
+                }
+                if (conn.responseCode != 200) {
+                    conn.disconnect()
+                    return@withContext null
+                }
+                val bytes = conn.inputStream.use { it.readBytes() }
+                conn.disconnect()
+                if (bytes.isEmpty()) return@withContext null
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                var sample = 1
+                while (bounds.outWidth / sample > 960 || bounds.outHeight / sample > 960) {
+                    sample *= 2
+                }
+                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            } catch (_: Exception) {
+                null
+            }
+        }
+        if (loaded != null) {
+            previewBitmapCache.put(proxyUrl, loaded)
+            bitmap = loaded
+        } else {
+            failedPreviewUrls.put(proxyUrl, true)
+            failed = true
+        }
+    }
+
+    bitmap?.let { bmp ->
+        Spacer(Modifier.height(4.dp))
+        Image(
+            bitmap = bmp.asImageBitmap(),
+            contentDescription = "Podgląd obrazka",
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .fillMaxWidth(0.75f)
+                .heightIn(min = 60.dp, max = 180.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .clickable {
+                    try {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(rawUrl)))
+                    } catch (_: Exception) {}
+                }
+        )
+    }
+}
+
+@Composable
+private fun MentionsListDialog(
+    channelTarget: String,
+    mentions: List<ChatMessage>,
+    onDismiss: () -> Unit,
+    onJump: (ChatMessage) -> Unit,
+    onClearAll: () -> Unit
+) {
+        val DS = LocalStrings.current
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier.fillMaxWidth(0.9f),
+            containerColor = SurfaceDark,
+            title = {
+                Text(
+                    DS.mentionsTitle(channelTarget, mentions.size),
+                    color = HighlightBar,
+                    fontSize = 17.sp
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = DialogMaxHeight)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (mentions.isEmpty()) {
+                        Text(DS.noUnreadMentions, color = TextMuted, fontSize = 13.sp)
+                    } else {
+                    mentions.forEach { m ->
+                        Surface(
+                            color = BgDark,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onJump(m) }
+                        ) {
+                            Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)) {
+                                Row(
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        "<${m.nick}>",
+                                        color = HighlightBar,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        formatTime(m.ts),
+                                        color = TextMuted,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                }
+                                Text(
+                                    m.text,
+                                    color = TextPrimary,
+                                    fontSize = 12.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (mentions.isNotEmpty()) {
+                TextButton(onClick = onClearAll) {
+                    Text("Wyczyść", color = AccentRed)
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Zamknij") }
+        }
+    )
+}
+
+@Composable
+private fun HapticsSettingsDialog(
+    initial: HapticSettings,
+    onDismiss: () -> Unit,
+    onSave: (HapticSettings) -> Unit
+) {
+    val DS = LocalStrings.current
+    var enabled by remember(initial) { mutableStateOf(initial.enabled) }
+    var onLongPress by remember(initial) { mutableStateOf(initial.onLongPress) }
+    var onSend by remember(initial) { mutableStateOf(initial.onSend) }
+    var onAction by remember(initial) { mutableStateOf(initial.onAction) }
+    var onSwitchChannel by remember(initial) { mutableStateOf(initial.onSwitchChannel) }
+    var onHighlight by remember(initial) { mutableStateOf(initial.onHighlight) }
+    var onPmMessage by remember(initial) { mutableStateOf(initial.onPmMessage) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier.fillMaxWidth(0.9f),
+        containerColor = SurfaceDark,
+        title = { Text(DS.hapticsTitle, color = AccentBlue, fontSize = 17.sp) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = DialogMaxHeight)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                SwitchRow(DS.hapticsMaster, enabled) { enabled = it }
+                HorizontalDivider(color = SurfaceElevated, modifier = Modifier.padding(vertical = 4.dp))
+                Text(DS.hapticsSecIncoming, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = TextMuted)
+                SwitchRow(DS.hapticsHighlight, onHighlight, enabled) { onHighlight = it }
+                SwitchRow(DS.hapticsPm, onPmMessage, enabled) { onPmMessage = it }
+                HorizontalDivider(color = SurfaceElevated, modifier = Modifier.padding(vertical = 4.dp))
+                Text(DS.hapticsSecTouch, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = TextMuted)
+                SwitchRow(DS.hapticsLongPress, onLongPress, enabled) { onLongPress = it }
+                SwitchRow(DS.hapticsSend, onSend, enabled) { onSend = it }
+                SwitchRow(DS.hapticsActions, onAction, enabled) { onAction = it }
+                SwitchRow(DS.hapticsSwitch, onSwitchChannel, enabled) { onSwitchChannel = it }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onSave(
+                        HapticSettings(
+                            enabled = enabled,
+                            onLongPress = onLongPress,
+                            onSend = onSend,
+                            onAction = onAction,
+                            onSwitchChannel = onSwitchChannel,
+                            onHighlight = onHighlight,
+                            onPmMessage = onPmMessage
+                        )
+                    )
+                }
+            ) { Text(DS.save) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(DS.cancel) }
+        }
+    )
+}
+
+@Composable
+private fun AboutDialog(onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val versionName = remember {
+        try {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.22"
+        } catch (_: Exception) {
+            "1.22"
+        }
+    }
+    var checking by remember { mutableStateOf(false) }
+    var updateStatus by remember { mutableStateOf<String?>(null) }
+    var updateUrl by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    val repoUrl = "https://github.com/pajretX/IrssiDroid"
+
+    fun parseVersionParts(v: String): List<Int> =
+        v.trim().removePrefix("v").removePrefix("V")
+            .split(".", "-", "_")
+            .mapNotNull { it.toIntOrNull() }
+
+    fun isNewerVersion(remote: String, local: String): Boolean {
+        val r = parseVersionParts(remote)
+        val l = parseVersionParts(local)
+        val n = maxOf(r.size, l.size)
+        for (i in 0 until n) {
+            val rv = r.getOrElse(i) { 0 }
+            val lv = l.getOrElse(i) { 0 }
+            if (rv != lv) return rv > lv
+        }
+        return false
+    }
+
+        val DS = LocalStrings.current
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier.fillMaxWidth(0.9f),
+            containerColor = SurfaceDark,
+            title = {
+                Column {
+                    Text("IrssiDroid by pajretX", color = AccentBlue, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                    Text(DS.aboutVersion(versionName), color = TextMuted, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                }
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = DialogMaxHeight)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        DS.aboutDesc,
+                        color = TextPrimary,
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp
+                    )
+                    Text(
+                        DS.aboutLicense,
+                        color = TextMuted,
+                        fontSize = 12.sp
+                    )
+                Text(
+                    text = repoUrl,
+                    color = AccentBlue,
+                    fontSize = 12.sp,
+                    modifier = Modifier.clickable {
+                        try {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(repoUrl)))
+                        } catch (_: Exception) {}
+                    }
+                )
+                HorizontalDivider(color = SurfaceElevated)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        enabled = !checking,
+                        onClick = {
+                            checking = true
+                            updateStatus = null
+                            updateUrl = null
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    try {
+                                        val conn = (URL("https://api.github.com/repos/pajretX/IrssiDroid/releases/latest").openConnection() as HttpURLConnection).apply {
+                                            connectTimeout = 6000
+                                            readTimeout = 8000
+                                            setRequestProperty("Accept", "application/vnd.github+json")
+                                            setRequestProperty("User-Agent", "IrssiDroid/$versionName")
+                                        }
+                                        val code = conn.responseCode
+                                        if (code == 404 || code == 403) {
+                                            conn.disconnect()
+                                            return@withContext Triple("Brak dostępu do release'ów (repo prywatne lub limit API).", null, false)
+                                        }
+                                        if (code != 200) {
+                                            conn.disconnect()
+                                            return@withContext Triple("Nie udało się sprawdzić (HTTP $code).", null, false)
+                                        }
+                                        val body = conn.inputStream.bufferedReader().use { it.readText() }
+                                        conn.disconnect()
+                                        val obj = org.json.JSONObject(body)
+                                        val tag = obj.optString("tag_name")
+                                        var dlUrl = obj.optString("html_url").ifBlank { "$repoUrl/releases/latest" }
+                                        val assets = obj.optJSONArray("assets")
+                                        if (assets != null) {
+                                            for (i in 0 until assets.length()) {
+                                                val a = assets.optJSONObject(i) ?: continue
+                                                if (a.optString("name").endsWith(".apk", ignoreCase = true)) {
+                                                    dlUrl = a.optString("browser_download_url").ifBlank { dlUrl }
+                                                    break
+                                                }
+                                            }
+                                        }
+                                        if (tag.isNotBlank() && isNewerVersion(tag, versionName)) {
+                                            Triple("Dostępna nowa wersja: $tag", dlUrl, true)
+                                        } else {
+                                            Triple("Masz najnowszą wersję (v$versionName).", null, false)
+                                        }
+                                    } catch (_: Exception) {
+                                        Triple("Błąd połączenia z GitHubem.", null, false)
+                                    }
+                                }
+                                checking = false
+                                updateStatus = res.first
+                                updateUrl = res.second
+                            }
+                        }
+                    ) {
+                        Text(if (checking) "Sprawdzanie..." else "Sprawdź aktualizacje", fontSize = 12.sp)
+                    }
+                    if (updateUrl != null) {
+                        TextButton(onClick = {
+                            try {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(updateUrl!!)))
+                            } catch (_: Exception) {}
+                        }) {
+                            Text("Pobierz", color = AccentGreen, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+                if (updateStatus != null) {
+                    Text(
+                        updateStatus!!,
+                        color = if (updateUrl != null) AccentGreen else TextMuted,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Zamknij") }
+        }
+    )
+}
+
+@Composable
+private fun DccFilesDialog(
+    offers: List<DccOffer>,
+    files: List<DccFile>,
+    onDismiss: () -> Unit,
+    onRefresh: () -> Unit,
+    onAccept: (DccOffer) -> Unit,
+    onReject: (DccOffer) -> Unit,
+    onDownload: (String) -> Unit,
+    onDelete: (String) -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier.fillMaxWidth(0.9f),
+        containerColor = SurfaceDark,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Pliki DCC", color = AccentBlue, fontSize = 17.sp)
+                IconButton(onClick = onRefresh) {
+                    Icon(Icons.Default.Refresh, contentDescription = "Odśwież", tint = AccentBlue)
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = DialogMaxHeight)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (offers.isNotEmpty()) {
+                    Text("Oczekujące oferty:", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = HighlightBar)
+                    offers.forEach { o ->
+                        Surface(color = BgDark, shape = RoundedCornerShape(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(o.file, color = TextPrimary, fontSize = 13.sp, fontFamily = FontFamily.Monospace)
+                                Text("Od: ${o.nick} (${o.network}) • ${formatBytes(o.size)}", color = TextMuted, fontSize = 11.sp)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(onClick = { onAccept(o) }) { Text("Akceptuj", color = AccentGreen, fontSize = 12.sp) }
+                                    TextButton(onClick = { onReject(o) }) { Text("Odrzuć", color = AccentRed, fontSize = 12.sp) }
+                                }
+                            }
+                        }
+                    }
+                    HorizontalDivider(color = SurfaceElevated)
+                }
+                Text("Odebrane pliki (${files.size}):", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = TextMuted)
+                if (files.isEmpty()) {
+                    Text("Brak odebranych plików w katalogu DCC.", color = TextMuted, fontSize = 12.sp)
+                } else {
+                    files.forEach { f ->
+                        Surface(color = BgDark, shape = RoundedCornerShape(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(f.name, color = TextPrimary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, fontFamily = FontFamily.Monospace)
+                                    Text(formatBytes(f.size), color = TextMuted, fontSize = 10.sp)
+                                }
+                                TextButton(onClick = { onDownload(f.name) }) { Text("Pobierz", color = AccentBlue, fontSize = 11.sp) }
+                                TextButton(onClick = { onDelete(f.name) }) { Text("Usuń", color = AccentRed, fontSize = 11.sp) }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Zamknij") }
+        }
+    )
+}
+
 @Composable
 private fun MessageRow(
     msg: ChatMessage,
     nickItem: NickItem? = null,
     mark: NickMark? = null,
     fontScale: Float = 1.0f,
+    previewsEnabled: Boolean = false,
+    previewUrlProvider: (String) -> String = { "" },
     onNickClick: (String) -> Unit = {}
 ) {
     val timeStr = formatTime(msg.ts)
@@ -2639,8 +4062,9 @@ private fun MessageRow(
             }
             when (msg.kind) {
                 "event" -> {
+                    val eventText = localizeEventText(msg.text, LocalStrings.current.isEn)
                     withStyle(SpanStyle(color = customColor ?: TextMuted, fontSize = (12f * fontScale).sp, fontStyle = FontStyle.Italic)) {
-                        append("* ${msg.nick} ${msg.text}")
+                        append("* ${msg.nick} $eventText")
                     }
                 }
                 "action", "own_action" -> {
@@ -2691,12 +4115,25 @@ private fun MessageRow(
                 }
             }
         }
-        Text(
-            text = line,
-            fontSize = (14f * fontScale).sp,
-            lineHeight = (19f * fontScale).sp,
-            fontFamily = if (ForceMonospace) FontFamily.Monospace else FontFamily.Default
-        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = line,
+                fontSize = (14f * fontScale).sp,
+                lineHeight = (19f * fontScale).sp,
+                fontFamily = if (ForceMonospace) FontFamily.Monospace else FontFamily.Default
+            )
+            if (previewsEnabled) {
+                val urls = remember(msg.id, msg.text) {
+                    previewUrlRegex.findAll(msg.text).map { it.value.trimEnd('.', ',', ';', ')', ']') }.distinct().take(2).toList()
+                }
+                urls.forEach { rawUrl ->
+                    val proxy = previewUrlProvider(rawUrl)
+                    if (proxy.isNotBlank()) {
+                        LinkImagePreview(rawUrl = rawUrl, proxyUrl = proxy)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2812,27 +4249,35 @@ private fun SwitchRow(
 @Composable
 private fun ChannelNotifyDialog(
     channel: ChannelInfo,
+    previewOverride: Boolean?,
+    globalPreviewsEnabled: Boolean,
+    pmHapticOverride: Boolean? = null,
+    globalPmHapticEnabled: Boolean = true,
     onDismiss: () -> Unit,
-    onSelectMode: (String) -> Unit
+    onSelectMode: (String) -> Unit,
+    onSelectPreview: (Boolean?) -> Unit,
+    onSelectPmHaptic: (Boolean?) -> Unit = {}
 ) {
+    val DS = LocalStrings.current
     val options = listOf(
-        "default" to "Domyślne (wg ustawień globalnych)",
-        "mentions" to "Tylko PM / nick / słowa kluczowe",
-        "all" to "Wszystkie wiadomości na tym kanale",
-        "mute" to "Wycisz ten kanał całkowicie"
+        "default" to DS.notifyDefault,
+        "mentions" to DS.notifyMentions,
+        "all" to DS.notifyAll,
+        "mute" to DS.notifyMute
     )
     AlertDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
         modifier = Modifier.fillMaxWidth(0.9f),
         containerColor = SurfaceDark,
-        title = { Text("Powiadomienia: ${channel.target}", color = TextPrimary, fontSize = 17.sp) },
+        title = { Text(DS.optionsTitle(channel.target), color = TextPrimary, fontSize = 17.sp) },
         text = {
             Column(
                 modifier = Modifier
                     .heightIn(max = DialogMaxHeight)
                     .verticalScroll(rememberScrollState())
             ) {
+                Text(DS.notifySection, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = TextMuted)
                 options.forEach { (mode, label) ->
                     Row(
                         modifier = Modifier
@@ -2847,6 +4292,48 @@ private fun ChannelNotifyDialog(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(label, color = TextPrimary, fontSize = 14.sp)
+                    }
+                }
+                HorizontalDivider(color = SurfaceElevated, modifier = Modifier.padding(vertical = 8.dp))
+                Text(
+                    "Podgląd miniatur obrazków (globalnie: ${if (globalPreviewsEnabled) "wł." else "wył."})",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextMuted
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val pOpts: List<Pair<Boolean?, String>> = listOf(null to "Globalne", true to "Włączone", false to "Wyłączone")
+                    pOpts.forEach { (valOpt, lbl) ->
+                        FilterChip(
+                            selected = previewOverride == valOpt,
+                            onClick = { onSelectPreview(valOpt) },
+                            label = { Text(lbl, fontSize = 11.sp) }
+                        )
+                    }
+                }
+                if (channel.isPm) {
+                    HorizontalDivider(color = SurfaceElevated, modifier = Modifier.padding(vertical = 8.dp))
+                    Text(
+                        "Wibracje przy nowej wiadomości PM (globalnie: ${if (globalPmHapticEnabled) "wł." else "wył."})",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextMuted
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val hOpts: List<Pair<Boolean?, String>> = listOf(null to "Globalne", true to "Włączone", false to "Wyłączone")
+                        hOpts.forEach { (valOpt, lbl) ->
+                            FilterChip(
+                                selected = pmHapticOverride == valOpt,
+                                onClick = { onSelectPmHaptic(valOpt) },
+                                label = { Text(lbl, fontSize = 11.sp) }
+                            )
+                        }
                     }
                 }
             }
@@ -3633,7 +5120,16 @@ private fun NickMarkDialog(
 ) {
     var colorHex by remember(existing) { mutableStateOf(existing?.colorHex?.ifBlank { "#4DABF7" } ?: "#4DABF7") }
     var highlightBg by remember(existing) { mutableStateOf(existing?.highlightBg ?: false) }
-    var globalScope by remember(existing) { mutableStateOf(existing?.scopeTarget == "*") }
+    var scopeChannel by remember(existing, channel) {
+        mutableStateOf(
+            when {
+                existing != null && existing.scopeTarget == "*" -> ""
+                existing != null -> existing.scopeTarget
+                channel.startsWith("#") -> channel
+                else -> ""
+            }
+        )
+    }
     var note by remember(existing) { mutableStateOf(existing?.note ?: "") }
     var notifyMsg by remember(existing) { mutableStateOf(existing?.notifyMsg ?: false) }
     var notifyJoin by remember(existing) { mutableStateOf(existing?.notifyJoin ?: false) }
@@ -3700,7 +5196,13 @@ private fun NickMarkDialog(
                 )
 
                 SwitchRow("Podświetlaj tło wiadomości", highlightBg) { highlightBg = it }
-                SwitchRow("Globalnie (wszystkie kanały)", globalScope) { globalScope = it }
+                OutlinedTextField(
+                    value = scopeChannel,
+                    onValueChange = { scopeChannel = it },
+                    label = { Text("#kanał (puste = globalnie)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
                 OutlinedTextField(
                     value = note,
                     onValueChange = { note = it },
@@ -3729,7 +5231,7 @@ private fun NickMarkDialog(
                     onSave(
                         NickMark(
                             network = network,
-                            scopeTarget = if (globalScope) "*" else channel,
+                            scopeTarget = scopeChannel.trim().ifEmpty { "*" },
                             nick = nick,
                             colorHex = colorHex.trim(),
                             highlightBg = highlightBg,
@@ -3880,6 +5382,103 @@ private fun MarksListDialog(
             }
         )
     }
+}
+
+@Composable
+private fun EventFiltersDialog(
+    channel: ChannelInfo?,
+    initial: EventFilters,
+    hasCustomOverride: Boolean,
+    onDismiss: () -> Unit,
+    onSaveGlobal: (EventFilters) -> Unit,
+    onSaveChannel: (String, EventFilters) -> Unit,
+    onResetChannel: (String) -> Unit
+) {
+    var useCustom by remember(channel, hasCustomOverride) { mutableStateOf(channel == null || hasCustomOverride) }
+    var chatOnly by remember(initial) { mutableStateOf(initial.chatOnly) }
+    var showJoin by remember(initial) { mutableStateOf(initial.showJoin) }
+    var showPart by remember(initial) { mutableStateOf(initial.showPart) }
+    var showQuit by remember(initial) { mutableStateOf(initial.showQuit) }
+    var showNick by remember(initial) { mutableStateOf(initial.showNick) }
+    var showMode by remember(initial) { mutableStateOf(initial.showMode) }
+    var showTopic by remember(initial) { mutableStateOf(initial.showTopic) }
+    var showKickBan by remember(initial) { mutableStateOf(initial.showKickBan) }
+
+    val detailsEnabled = !chatOnly && useCustom
+
+        val DS = LocalStrings.current
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier.fillMaxWidth(0.9f),
+            containerColor = SurfaceDark,
+            title = {
+                Text(
+                    if (channel != null) DS.filtersTitleChannel(channel.target) else DS.filtersTitleGlobal,
+                    color = AccentBlue,
+                    fontSize = 17.sp
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = DialogMaxHeight)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        DS.filtersHint,
+                        color = TextMuted,
+                        fontSize = 11.sp
+                    )
+                    if (channel != null) {
+                        SwitchRow(DS.filtersCustom, useCustom) { useCustom = it }
+                        HorizontalDivider(color = SurfaceElevated, modifier = Modifier.padding(vertical = 4.dp))
+                    }
+                    SwitchRow(DS.filtersChatOnly, chatOnly, useCustom) { chatOnly = it }
+                    HorizontalDivider(color = SurfaceElevated, modifier = Modifier.padding(vertical = 4.dp))
+                    SwitchRow(DS.filtersShowJoin, showJoin, detailsEnabled) { showJoin = it }
+                    SwitchRow(DS.filtersShowPart, showPart, detailsEnabled) { showPart = it }
+                    SwitchRow(DS.filtersShowQuit, showQuit, detailsEnabled) { showQuit = it }
+                    SwitchRow(DS.filtersShowNick, showNick, detailsEnabled) { showNick = it }
+                    SwitchRow(DS.filtersShowMode, showMode, detailsEnabled) { showMode = it }
+                    SwitchRow(DS.filtersShowTopic, showTopic, detailsEnabled) { showTopic = it }
+                    SwitchRow(DS.filtersShowKickBan, showKickBan, detailsEnabled) { showKickBan = it }
+
+                    if (channel != null && hasCustomOverride) {
+                        TextButton(onClick = { onResetChannel(channel.key) }) {
+                            Text(DS.filtersResetGlobal, color = HighlightBar, fontSize = 12.sp)
+                        }
+                    }
+                }
+            },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val f = EventFilters(
+                        chatOnly = chatOnly,
+                        showJoin = showJoin,
+                        showPart = showPart,
+                        showQuit = showQuit,
+                        showNick = showNick,
+                        showMode = showMode,
+                        showTopic = showTopic,
+                        showKickBan = showKickBan
+                    )
+                    if (channel == null) {
+                        onSaveGlobal(f)
+                    } else if (useCustom) {
+                        onSaveChannel(channel.key, f)
+                    } else {
+                        onResetChannel(channel.key)
+                    }
+                }
+            ) { Text("Zapisz") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Anuluj") }
+        }
+    )
 }
 
 @Composable

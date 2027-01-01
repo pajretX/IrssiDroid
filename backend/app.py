@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import hashlib
 import hmac
+import html as html_lib
+import ipaddress
 import json
 import logging
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import subprocess
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlparse
 
 import httpx
 import yaml
@@ -33,7 +37,7 @@ from fastapi import (
     WebSocketDisconnect,
     status,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
@@ -48,6 +52,11 @@ log = logging.getLogger("irssi-bridge")
 SOCKET_PATH = Path(os.getenv("IRSSI_BRIDGE_SOCK", "/run/irssi-bridge/irssi.sock"))
 DB_PATH = Path(os.getenv("IRSSI_BRIDGE_DB", "/opt/irssi-bridge/data/history.db"))
 DCC_DIR = Path(os.getenv("IRSSI_DCC_DIR", "/opt/irssi-bridge/dcc_tmp"))
+DCC_IN_DIR = DCC_DIR / "received"
+PREVIEW_CACHE_DIR = DB_PATH.parent / "preview_cache"
+MAX_PREVIEW_BYTES = 5 * 1024 * 1024  # 5 MB
+PREVIEW_TTL_OK = 24 * 3600
+PREVIEW_TTL_NEG = 15 * 60
 AUTOOP_FILE = Path(os.getenv("IRSSI_AUTOOP_FILE", str(Path.home() / ".irssi" / "autoop")))
 SCRIPTS_DIR = Path(os.getenv("IRSSI_SCRIPTS_DIR", str(Path.home() / ".irssi" / "scripts")))
 IRCLOGS_DIR = Path(os.getenv("IRSSI_LOGS_DIR", str(Path.home() / "irclogs")))
@@ -608,8 +617,11 @@ class BridgeHub:
         self.irssi_server: asyncio.AbstractServer | None = None
         self.servers: list[dict[str, Any]] = []
         self.ignores: list[str] = []
+        self.live_channels: set[tuple[str, str]] = set()
+        self.has_synced: bool = False
         self.loaded_scripts: set[str] = set()
         self.otr_states: dict[str, str] = {}
+        self.dcc_offers: list[dict[str, Any]] = []
         self.clients: dict[WebSocket, tuple[str, str] | None] = {}
         self.http_client: httpx.AsyncClient | None = None
         self._last_ntfy_ts = 0.0
@@ -620,6 +632,8 @@ class BridgeHub:
 
     async def start(self) -> None:
         DCC_DIR.mkdir(parents=True, exist_ok=True)
+        DCC_IN_DIR.mkdir(parents=True, exist_ok=True)
+        PREVIEW_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         self.http_client = httpx.AsyncClient(timeout=8.0)
         SOCKET_PATH.parent.mkdir(parents=True, exist_ok=True)
         if SOCKET_PATH.exists():
@@ -668,13 +682,23 @@ class BridgeHub:
         for ws in dead:
             self.clients.pop(ws, None)
 
+    def get_channels_with_status(self) -> list[dict[str, Any]]:
+        channels = self.store.get_channels(self.ignores)
+        for ch in channels:
+            if ch.get("is_pm") or not self.has_synced:
+                ch["joined"] = True
+            else:
+                key = (str(ch.get("network") or "").lower(), str(ch.get("target") or "").lower())
+                ch["joined"] = key in self.live_channels
+        return channels
+
     async def broadcast_channels(self) -> None:
         await self.broadcast(
             {
                 "type": "channels_update",
                 "irssi_connected": self.irssi_connected,
                 "servers": self.servers,
-                "channels": self.store.get_channels(self.ignores),
+                "channels": self.get_channels_with_status(),
             }
         )
 
@@ -791,14 +815,20 @@ class BridgeHub:
         if etype == "sync":
             self.servers = event.get("servers") or []
             self.ignores = [str(m) for m in (event.get("ignores") or [])]
+            live: set[tuple[str, str]] = set()
             for ch in event.get("channels") or []:
+                net = str(ch.get("network") or "")
+                tgt = str(ch.get("target") or "")
+                live.add((net.lower(), tgt.lower()))
                 self.store.upsert_channel(
-                    network=str(ch.get("network") or ""),
-                    target=str(ch.get("target") or ""),
+                    network=net,
+                    target=tgt,
                     is_pm=False,
                     topic=str(ch.get("topic") or ""),
                     own_nick=str(ch.get("own_nick") or ""),
                 )
+            self.live_channels = live
+            self.has_synced = True
             for q in event.get("queries") or []:
                 self.store.upsert_channel(
                     network=str(q.get("network") or ""),
@@ -838,6 +868,57 @@ class BridgeHub:
             state = str(event.get("state") or "off")
             self.otr_states[f"{net.lower()}|{tgt.lower()}"] = state
             await self.broadcast(event)
+            return
+
+        if etype == "dcc_offer":
+            offer = {
+                "network": str(event.get("network") or ""),
+                "nick": str(event.get("nick") or ""),
+                "file": str(event.get("file") or ""),
+                "size": int(event.get("size") or 0),
+                "ip": str(event.get("ip") or ""),
+                "port": int(event.get("port") or 0),
+                "ts": int(event.get("ts") or now_ms()),
+            }
+            self.dcc_offers = [
+                o for o in self.dcc_offers
+                if not (
+                    o["network"].lower() == offer["network"].lower()
+                    and o["nick"].lower() == offer["nick"].lower()
+                    and o["file"] == offer["file"]
+                )
+            ]
+            self.dcc_offers.insert(0, offer)
+            self.dcc_offers = self.dcc_offers[:20]
+            await self.broadcast({"type": "dcc_offer", "offer": offer, "offers": self.dcc_offers})
+            return
+
+        if etype == "dcc_status":
+            net = str(event.get("network") or "")
+            nick = str(event.get("nick") or "")
+            fname = str(event.get("file") or "")
+            st = str(event.get("status") or "")
+            if st in ("started", "done", "closed"):
+                self.dcc_offers = [
+                    o for o in self.dcc_offers
+                    if not (
+                        o["network"].lower() == net.lower()
+                        and o["nick"].lower() == nick.lower()
+                        and o["file"] == fname
+                    )
+                ]
+            await self.broadcast(
+                {
+                    "type": "dcc_status",
+                    "status": st,
+                    "network": net,
+                    "nick": nick,
+                    "file": fname,
+                    "size": int(event.get("size") or 0),
+                    "transfd": int(event.get("transfd") or 0),
+                    "offers": self.dcc_offers,
+                }
+            )
             return
 
         if etype in ("names", "channel_info", "mode_list", "whois", "ctcp_reply", "otr_info"):
@@ -1027,7 +1108,7 @@ async def get_channels() -> dict[str, Any]:
     return {
         "irssi_connected": hub.irssi_connected,
         "servers": hub.servers,
-        "channels": store.get_channels(hub.ignores),
+        "channels": hub.get_channels_with_status(),
     }
 
 
@@ -1229,6 +1310,253 @@ async def dcc_send_file(
         raise HTTPException(status_code=503, detail="irssi is not connected")
 
     return {"ok": True, "filename": safe_name, "size": total}
+
+
+def _list_dcc_received() -> list[dict[str, Any]]:
+    DCC_IN_DIR.mkdir(parents=True, exist_ok=True)
+    items: list[dict[str, Any]] = []
+    for p in sorted(DCC_IN_DIR.iterdir(), key=lambda x: x.stat().st_mtime if x.exists() else 0, reverse=True):
+        if p.is_file():
+            st = p.stat()
+            items.append({"name": p.name, "size": st.st_size, "mtime": int(st.st_mtime * 1000)})
+    return items
+
+
+class DccOfferAction(BaseModel):
+    network: str = ""
+    nick: str
+    file: str = ""
+
+
+@app.get("/api/dcc/files", dependencies=[Depends(require_auth)])
+async def dcc_list_files() -> dict[str, Any]:
+    return {"offers": hub.dcc_offers, "files": _list_dcc_received()}
+
+
+@app.post("/api/dcc/accept", dependencies=[Depends(require_auth)])
+async def dcc_accept(body: DccOfferAction) -> dict[str, Any]:
+    DCC_IN_DIR.mkdir(parents=True, exist_ok=True)
+    ok = await hub.send_to_irssi(
+        {
+            "cmd": "dcc_accept",
+            "network": body.network,
+            "nick": body.nick.strip(),
+            "file": body.file,
+            "dest_dir": str(DCC_IN_DIR),
+        }
+    )
+    if not ok:
+        raise HTTPException(status_code=503, detail="irssi is not connected")
+    hub.dcc_offers = [
+        o for o in hub.dcc_offers
+        if not (
+            o["network"].lower() == body.network.lower()
+            and o["nick"].lower() == body.nick.strip().lower()
+            and o["file"] == body.file
+        )
+    ]
+    await hub.broadcast({"type": "dcc_status", "status": "accepting", "network": body.network, "nick": body.nick, "file": body.file, "offers": hub.dcc_offers})
+    return {"ok": True, "offers": hub.dcc_offers}
+
+
+@app.post("/api/dcc/reject", dependencies=[Depends(require_auth)])
+async def dcc_reject(body: DccOfferAction) -> dict[str, Any]:
+    await hub.send_to_irssi(
+        {"cmd": "dcc_reject", "network": body.network, "nick": body.nick.strip(), "file": body.file}
+    )
+    hub.dcc_offers = [
+        o for o in hub.dcc_offers
+        if not (
+            o["network"].lower() == body.network.lower()
+            and o["nick"].lower() == body.nick.strip().lower()
+            and o["file"] == body.file
+        )
+    ]
+    await hub.broadcast({"type": "dcc_status", "status": "rejected", "network": body.network, "nick": body.nick, "file": body.file, "offers": hub.dcc_offers})
+    return {"ok": True, "offers": hub.dcc_offers}
+
+
+@app.get("/api/dcc/download")
+async def dcc_download_file(
+    file: str = Query(...),
+    token: str | None = Query(None),
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+) -> FileResponse:
+    candidate = token or (credentials.credentials if credentials else None)
+    if not check_token(candidate):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or missing token")
+    base = DCC_IN_DIR.resolve()
+    target = (base / Path(file).name).resolve()
+    if base not in target.parents or not target.is_file():
+        raise HTTPException(status_code=404, detail="Plik nie istnieje")
+    return FileResponse(path=target, filename=target.name, media_type="application/octet-stream")
+
+
+@app.delete("/api/dcc/file", dependencies=[Depends(require_auth)])
+async def dcc_delete_file(file: str = Query(...)) -> dict[str, Any]:
+    base = DCC_IN_DIR.resolve()
+    target = (base / Path(file).name).resolve()
+    if base not in target.parents or not target.is_file():
+        raise HTTPException(status_code=404, detail="Plik nie istnieje")
+    target.unlink(missing_ok=True)
+    return {"ok": True, "files": _list_dcc_received()}
+
+
+# --- Safe image preview proxy (direct images + og:image/twitter:image HTML wrappers like ibb.co) ---
+_OG_IMAGE_PATTERNS = [
+    re.compile(r'<meta[^>]+(?:property|name)=["\']og:image(?::secure_url)?["\'][^>]+content=["\']([^"\']+)["\']', re.I),
+    re.compile(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']og:image(?::secure_url)?["\']', re.I),
+    re.compile(r'<meta[^>]+(?:property|name)=["\']twitter:image(?::src)?["\'][^>]+content=["\']([^"\']+)["\']', re.I),
+    re.compile(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']twitter:image(?::src)?["\']', re.I),
+    re.compile(r'<link[^>]+rel=["\']image_src["\'][^>]+href=["\']([^"\']+)["\']', re.I),
+]
+
+
+def _is_safe_public_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname
+    if host.lower() in ("localhost", "ip6-localhost"):
+        return False
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except Exception:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        ip_str = info[4][0]
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return False
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            return False
+    return True
+
+
+def _extract_og_image(html_text: str, base_url: str) -> str | None:
+    for pat in _OG_IMAGE_PATTERNS:
+        m = pat.search(html_text)
+        if m:
+            raw = html_lib.unescape(m.group(1).strip())
+            if raw:
+                return urljoin(base_url, raw)
+    return None
+
+
+async def _safe_fetch_preview(url: str) -> tuple[bytes, str] | None:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; IrssiDroidPreview/1.0)",
+        "Accept": "image/avif,image/webp,image/png,image/jpeg,image/gif,text/html;q=0.9,*/*;q=0.5",
+    }
+    async with httpx.AsyncClient(timeout=6.0, follow_redirects=False, headers=headers) as client:
+        cur = url
+        for _ in range(4):
+            if not _is_safe_public_url(cur):
+                return None
+            async with client.stream("GET", cur) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    loc = resp.headers.get("location")
+                    if not loc:
+                        return None
+                    cur = urljoin(cur, loc)
+                    continue
+                if resp.status_code != 200:
+                    return None
+                ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                if ctype.startswith("image/"):
+                    buf = bytearray()
+                    async for chunk in resp.aiter_bytes(65536):
+                        buf.extend(chunk)
+                        if len(buf) > MAX_PREVIEW_BYTES:
+                            return None
+                    return (bytes(buf), ctype) if buf else None
+                if ctype in ("text/html", "application/xhtml+xml"):
+                    buf = bytearray()
+                    async for chunk in resp.aiter_bytes(32768):
+                        buf.extend(chunk)
+                        if len(buf) >= 131072:
+                            break
+                    text = buf.decode("utf-8", errors="ignore")
+                    img_url = _extract_og_image(text, cur)
+                    if not img_url or img_url == cur:
+                        return None
+                    cur = img_url
+                    continue
+                return None
+    return None
+
+
+@app.get("/api/preview")
+async def get_image_preview(
+    url: str = Query(...),
+    token: str | None = Query(None),
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+) -> Response:
+    candidate = token or (credentials.credentials if credentials else None)
+    if not check_token(candidate):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or missing token")
+    clean_url = url.strip()
+    if not clean_url.startswith(("http://", "https://")) or len(clean_url) > 2048:
+        raise HTTPException(status_code=400, detail="Invalid URL")
+
+    PREVIEW_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(clean_url.encode("utf-8")).hexdigest()
+    meta_path = PREVIEW_CACHE_DIR / f"{digest}.json"
+    data_path = PREVIEW_CACHE_DIR / f"{digest}.bin"
+    now = time.time()
+
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            age = now - float(meta.get("ts") or 0)
+            if meta.get("ok") and age < PREVIEW_TTL_OK and data_path.is_file():
+                return Response(
+                    content=data_path.read_bytes(),
+                    media_type=str(meta.get("content_type") or "image/jpeg"),
+                    headers={"Cache-Control": "public, max-age=86400"},
+                )
+            if not meta.get("ok") and age < PREVIEW_TTL_NEG:
+                raise HTTPException(status_code=404, detail="No preview")
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+
+    result = await _safe_fetch_preview(clean_url)
+    if result is None:
+        try:
+            meta_path.write_text(json.dumps({"ok": False, "ts": now}), encoding="utf-8")
+        except Exception:
+            pass
+        raise HTTPException(status_code=404, detail="No preview")
+
+    img_bytes, ctype = result
+    try:
+        data_path.write_bytes(img_bytes)
+        meta_path.write_text(
+            json.dumps({"ok": True, "ts": now, "content_type": ctype, "size": len(img_bytes)}),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+    return Response(
+        content=img_bytes,
+        media_type=ctype,
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 def read_autoop_entries() -> list[dict[str, Any]]:
@@ -1920,7 +2248,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 "type": "hello",
                 "irssi_connected": hub.irssi_connected,
                 "servers": hub.servers,
-                "channels": store.get_channels(hub.ignores),
+                "channels": hub.get_channels_with_status(),
             },
             ensure_ascii=False,
         )
